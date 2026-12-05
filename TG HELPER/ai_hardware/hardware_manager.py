@@ -7,6 +7,7 @@ import time
 from typing import Optional, Callable
 from .robot_client import TGRobotClient
 from .smart_glasses import TGSmartGlasses
+from .glasses_registry import REGISTRY as GLASSES
 
 
 class AIHardwareManager:
@@ -139,47 +140,53 @@ class AIHardwareManager:
     # ========== TG智能眼镜 ==========
 
     def connect_glasses(self, ip: str = None) -> bool:
-        """连接TG智能眼镜"""
-        self.glasses_client = TGSmartGlasses()
+        """眼镜是客户端，PC 侧没有"连接"这个动作。
 
-        # 设置回调
-        self.glasses_client.on_connected = self._on_glasses_connected
-        self.glasses_client.on_disconnected = self._on_glasses_disconnected
-
-        result = self.glasses_client.connect(ip)
-        if result:
-            self.is_glasses_connected = True
-        return result
+        保留这个方法是为了让旧的调用（GUI 按钮、工具）继续可用：它现在只报告当前是否有眼镜在
+        线——那由眼镜自己的心跳决定。传进来的 ip 会被忽略，因为 TGH 从不主动拨号。
+        """
+        online = GLASSES.any_online()
+        self.is_glasses_connected = online
+        if online and self.on_glasses_connected:
+            self.on_glasses_connected()
+        return online
 
     def disconnect_glasses(self):
-        """断开智能眼镜连接"""
-        if self.glasses_client:
-            self.glasses_client.disconnect()
-            self.glasses_client = None
-        self.is_glasses_connected = False
+        """把在线会话标记为未知（眼镜下次心跳会立刻重建）。
 
-    def _on_glasses_connected(self):
-        """智能眼镜连接成功"""
-        self.is_glasses_connected = True
-        print("[HardwareManager] 智能眼镜已连接")
-        if self.on_glasses_connected:
-            self.on_glasses_connected()
-        if self.on_status_change:
-            self.on_status_change("glasses_connected")
-
-    def _on_glasses_disconnected(self):
-        """智能眼镜断开连接"""
+        真正的"离线"由心跳超时决定，PC 侧不能替对方断线，所以这里只清本地标志。
+        """
+        self.glasses_client = None
         self.is_glasses_connected = False
-        print("[HardwareManager] 智能眼镜已断开")
         if self.on_glasses_disconnected:
             self.on_glasses_disconnected()
-        if self.on_status_change:
-            self.on_status_change("glasses_disconnected")
+
+    def _on_glasses_connected(self):
+        self.is_glasses_connected = True
+        print("[HardwareManager] 智能眼镜在线")
+        if self.on_glasses_connected:
+            self.on_glasses_connected()
+        self.on_status_change("glasses_connected")
+
+    def _on_glasses_disconnected(self):
+        self.is_glasses_connected = False
+        print("[HardwareManager] 智能眼镜离线")
+        if self.on_glasses_disconnected:
+            self.on_glasses_disconnected()
+        self.on_status_change("glasses_disconnected")
 
     def send_to_glasses(self, text: str):
-        """发送文本到智能眼镜显示"""
-        if self.glasses_client and self.is_glasses_connected:
-            self.glasses_client.send_text(text)
+        """让眼镜说话/显示文本：入队，等眼镜来取。"""
+        if not text:
+            return False
+        self.is_glasses_connected = GLASSES.any_online()
+        if not self.is_glasses_connected:
+            return False
+        return GLASSES.say(str(text))
+
+    def glasses_status(self) -> dict:
+        """给 GUI 用：所有眼镜会话。"""
+        return {"any_online": GLASSES.any_online(), "sessions": GLASSES.all()}
 
     def send_notification_to_glasses(self, title: str, message: str):
         """发送通知到智能眼镜"""

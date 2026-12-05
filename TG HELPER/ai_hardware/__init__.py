@@ -4,6 +4,7 @@ TG HELPER AI硬件模块
 """
 
 from .robot_client import TGRobotClient
-from .smart_glasses import TGSmartGlasses, SmartGlassesDiscovery
+from .smart_glasses import TGSmartGlasses
+from .glasses_registry import REGISTRY as GLASSES_REGISTRY, GlassesRegistry
 
-__all__ = ['TGRobotClient', 'TGSmartGlasses', 'SmartGlassesDiscovery']
+__all__ = ['TGRobotClient', 'TGSmartGlasses', 'GLASSES_REGISTRY', 'GlassesRegistry']

@@ -1,175 +1,81 @@
 """
-TG智能眼镜 - 预留接口模块
-即将推出：支持语音交互、AI视觉、实时翻译等功能
+TG 智能眼镜 —— 客户端模型的薄封装。
+
+眼镜和手机端一样，是 TGH 的服务端 5001 的**客户端**：
+它发心跳登记自己、来取队列、确认已处理。
+
+因此这个文件不再包含： UDP 8889 发现、眼镜侧 WebSocket 服务、PC 主动拨号连接。
+那些都属于旧的「眼镜当服务器」设计，已删除。真正的会话与队列放在
+``ai_hardware.glasses_registry``，HTTP 接口在 ``api_server.py`` 的 ``/api/glasses/*``。
+
+这里保留 TGSmartGlasses 这个名字，是为了让 GUI 和工具里的旧调用不必立刻改；
+它现在只是寄存器的一层视图。
 """
-import threading
-import time
-from typing import Optional, Callable
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from .glasses_registry import REGISTRY
 
 
 class TGSmartGlasses:
-    """TG智能眼镜客户端（预留接口）"""
+    """一台眼镜的只读视图 + 发送入口。"""
 
-    def __init__(self):
-        self.connected = False
-        self.device_ip = ""
-        self.device_name = "TG Smart Glasses"
-        self.version = "0.0.0"
+    def __init__(self, name: str = ""):
+        self.name = (name or "").strip()
+        self.on_connected = None
+        self.on_disconnected = None
+        self.on_voice_data = None          # 语音在眼镜本地走 AI 助手，TGH 不接收音频
+        self.on_camera_frame = None        # 照片留在眼镜的存储卡上，TGH 不接收画面
+        self.on_notification = None
 
-        # 回调函数
-        self.on_connected: Optional[Callable] = None
-        self.on_disconnected: Optional[Callable] = None
-        self.on_voice_data: Optional[Callable] = None  # 语音数据回调
-        self.on_camera_frame: Optional[Callable] = None  # 摄像头画面回调
-        self.on_notification: Optional[Callable] = None  # 通知回调
+    # ------------------------------------------------------------------ 状态
+    @property
+    def session(self):
+        return REGISTRY.get(self.name) if self.name else REGISTRY.first_online()
 
-        # 功能开关
-        self.voice_assistant_enabled = True
-        self.realtime_translate_enabled = False
-        self.ai_vision_enabled = False
-        self.navigation_enabled = False
+    @property
+    def connected(self) -> bool:
+        sess = self.session
+        return bool(sess and sess.online)
 
-        # 状态
-        self.battery_level = 100
-        self.is_recording = False
-        self.is_playing = False
+    @property
+    def device_ip(self) -> str:
+        sess = self.session
+        return sess.ip if sess else ""
 
-        self._thread: Optional[threading.Thread] = None
-        self._stop_event = threading.Event()
+    @property
+    def battery_level(self) -> Optional[int]:
+        sess = self.session
+        return sess.battery if sess else None
 
-    def connect(self, ip: str = None) -> bool:
-        """
-        连接智能眼镜
-        :param ip: 设备IP地址，None则自动发现
-        :return: 是否连接成功
-        """
-        # TODO: 实现BLE/WiFi连接逻辑
-        print(f"[SmartGlasses] 连接设备: {ip or '自动发现'}")
-        self.connected = True
-        self.device_ip = ip or "192.168.x.x"
+    def status(self) -> Dict[str, Any]:
+        sess = self.session
+        return sess.snapshot() if sess else {"online": False}
 
-        if self.on_connected:
-            self.on_connected()
-        return True
+    # ------------------------------------------------------------------ 动作
+    def connect(self, ip: str = None) -> bool:      # noqa: ARG002 - 接口保持兼容
+        """眼镜自己连上来，这边只报告是否已有在线会话。"""
+        return self.connected
 
-    def disconnect(self):
-        """断开连接"""
-        self.connected = False
-        self._stop_event.set()
-        if self.on_disconnected:
-            self.on_disconnected()
+    def disconnect(self) -> None:
+        """PC 不能替眼镜断线；这里只清空本地视图。"""
+        return None
 
-    def start_voice_assistant(self):
-        """启动语音助手"""
-        if not self.connected:
-            return False
-        self.voice_assistant_enabled = True
-        print("[SmartGlasses] 语音助手已启动")
-        return True
+    def send_text(self, text: str) -> bool:
+        return REGISTRY.say(str(text), self.name)
 
-    def stop_voice_assistant(self):
-        """停止语音助手"""
-        self.voice_assistant_enabled = False
-        print("[SmartGlasses] 语音助手已停止")
+    def send_notification(self, title: str, body: str = "") -> bool:
+        return REGISTRY.notify(str(title), str(body), self.name)
 
-    def enable_realtime_translate(self, target_lang: str = "en"):
-        """
-        启用实时翻译
-        :param target_lang: 目标语言代码
-        """
-        if not self.connected:
-            return False
-        self.realtime_translate_enabled = True
-        print(f"[SmartGlasses] 实时翻译已启用 -> {target_lang}")
-        return True
+    def command(self, cmd: str, **args: Any) -> bool:
+        return REGISTRY.command(cmd, dict(args), self.name)
 
-    def disable_realtime_translate(self):
-        """禁用实时翻译"""
-        self.realtime_translate_enabled = False
-        print("[SmartGlasses] 实时翻译已禁用")
+    # ------------------------------------------------------------------ 队列
+    def pending(self, since: int = 0, limit: int = 8) -> List[Dict[str, Any]]:
+        sess = self.session
+        return sess.drain(since=since, limit=limit) if sess else []
 
-    def enable_ai_vision(self):
-        """启用AI视觉识别"""
-        if not self.connected:
-            return False
-        self.ai_vision_enabled = True
-        print("[SmartGlasses] AI视觉已启用")
-        return True
-
-    def disable_ai_vision(self):
-        """禁用AI视觉识别"""
-        self.ai_vision_enabled = False
-        print("[SmartGlasses] AI视觉已禁用")
-
-    def enable_navigation(self):
-        """启用AR导航"""
-        if not self.connected:
-            return False
-        self.navigation_enabled = True
-        print("[SmartGlasses] AR导航已启用")
-        return True
-
-    def disable_navigation(self):
-        """禁用AR导航"""
-        self.navigation_enabled = False
-        print("[SmartGlasses] AR导航已禁用")
-
-    def send_notification(self, title: str, message: str):
-        """
-        发送通知到眼镜显示
-        :param title: 通知标题
-        :param message: 通知内容
-        """
-        if not self.connected:
-            return False
-        print(f"[SmartGlasses] 通知: [{title}] {message}")
-        if self.on_notification:
-            self.on_notification({"title": title, "message": message})
-        return True
-
-    def send_text(self, text: str):
-        """
-        发送文本到眼镜显示
-        :param text: 要显示的文本
-        """
-        if not self.connected:
-            return False
-        print(f"[SmartGlasses] 显示文本: {text}")
-        return True
-
-    def get_battery_level(self) -> int:
-        """获取电池电量"""
-        return self.battery_level
-
-    def get_status(self) -> dict:
-        """获取设备状态"""
-        return {
-            "connected": self.connected,
-            "ip": self.device_ip,
-            "name": self.device_name,
-            "version": self.version,
-            "battery": self.battery_level,
-            "voice_assistant": self.voice_assistant_enabled,
-            "realtime_translate": self.realtime_translate_enabled,
-            "ai_vision": self.ai_vision_enabled,
-            "navigation": self.navigation_enabled,
-        }
-
-
-class SmartGlassesDiscovery:
-    """智能眼镜自动发现（预留）"""
-
-    DISCOVERY_PORT = 8889  # 与机器人不同的端口
-    BROADCAST_ADDR = "255.255.255.255"
-    DISCOVERY_MSG = "DISCOVER_TG_GLASSES"
-
-    @staticmethod
-    def discover(timeout: int = 5) -> list:
-        """
-        发现局域网内的智能眼镜
-        :param timeout: 发现超时时间（秒）
-        :return: 发现的设备列表
-        """
-        # TODO: 实现UDP发现逻辑
-        print(f"[SmartGlassesDiscovery] 发现设备... (超时: {timeout}s)")
-        return []
+    def ack(self, up_to: int) -> int:
+        sess = self.session
+        return sess.ack(up_to) if sess else 0
