@@ -328,3 +328,20 @@ This project uses a large number of third-party open-source software; for the fu
 | [TGAI CHAT](https://github.com/JXW666NB/TGAI_CHAT) | Android 手机 APP，离线运行 .TG 模型 | **下游**：移动端推理 |
 | **TG-HELPER** | 桌面 AI 助手，本地化智能办公 | **下游**：你在这里 |
 
+
+
+---
+
+## 🕶️ TG GLASS ULTRA — AI smart glasses (2026)
+
+A pair of AI glasses built for **225–250 CNY**, doing what glasses costing thousands do:
+
+- **160×80 full-colour HUD** showing clock, notifications, menus and AI answers
+- **Mid-air gesture control** (PAJ7620) — swipe left/right/up/down, push forward to confirm
+- **Camera** with hardware JPEG encoding
+- **1000 mAh battery**, about 3 hours of mixed use
+- **Open runtime**: TGOS on MicroPython (ESP32-P4 + ESP32-C5); third-party Python app packages can be installed, so it is not limited to one function
+- **AI agent with tool calling** (DeepSeek): take photos, change volume, open apps, control devices, and *hand office tasks to the PC* — one sentence and the computer does the work
+- **Phone app** (Flutter, in `TG HELPER MOBILE/`): ~60 fps screen mirror, remote gestures, camera viewfinder, and MP4 recording with sound straight into the gallery
+
+Source: [`TG GLASS ULTRA/firmware`](./TG%20GLASS%20ULTRA/firmware/micropython-usermod) · Phone app: [`TG HELPER MOBILE`](./TG%20HELPER%20MOBILE)
