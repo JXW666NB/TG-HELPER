@@ -307,7 +307,10 @@ static bool draw_cn(fb_t fb, int x, int y, uint32_t cp, int size, bool on)
     for (int r = 0; r < size; r++) {
         uint16_t mask = (uint16_t)(((uint16_t)rows[r * 2] << 8) | rows[r * 2 + 1]);
         for (int c = 0; c < size; c++) {
-            if (mask & (uint16_t)(0x8000u >> c)) {
+            /* Glyphs are stored left-aligned in `size` bits: bit (size-1) is the
+             * leftmost pixel. 12px rows occupy bits 11..0 (not 15..4), so test
+             * the size-relative bit instead of always starting at 0x8000. */
+            if (mask & (uint16_t)(1u << (size - 1 - c))) {
                 fb_px(fb, x + c, y + r, on);
             }
         }
