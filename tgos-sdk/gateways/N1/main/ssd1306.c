@@ -105,15 +105,20 @@ void ssd1306_text(int line, const char *text)
     }
 }
 
-void ssd1306_flush(void)
+void ssd1306_flush_raw(const uint8_t buf[8][128])
 {
-    if (!s_ready) {
+    if (!s_ready || buf == NULL) {
         return;
     }
     for (int page = 0; page < 8; page++) {
         cmd((uint8_t)(0xB0 | page));
         cmd(0x00);
         cmd(0x10);
-        wr(0x40, s_buf[page], 128);
+        wr(0x40, (const uint8_t *)buf[page], 128);
     }
+}
+
+void ssd1306_flush(void)
+{
+    ssd1306_flush_raw((const uint8_t (*)[128])s_buf);
 }

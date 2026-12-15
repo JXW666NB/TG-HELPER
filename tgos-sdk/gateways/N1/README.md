@@ -1,4 +1,4 @@
-# TG 智能网关 N1（ESP32 经典版 + SSD1306 128×64）
+# TG 智能网关 N1（ESP32 经典版 + SSD1306 128×64，固件 N1-0.2.0）
 
 N1 是 TGOS 生态里的 **局域网设备中枢 / 网关**：电脑（TG Helper）只绑定 N1 一台设备；台灯 L2 等 TGOS 设备由 N1 负责发现、入网（join/bind）、密钥保管、在线检测与按名字转发控制。PC 不保存子设备 IP、端口或密钥。
 
@@ -14,13 +14,27 @@ N1 是 TGOS 生态里的 **局域网设备中枢 / 网关**：电脑（TG Helper
 ## 2. 硬件与接线
 
 - 主控：**ESP32-D0WD-V3**（经典 ESP32，4 MB Flash；已验证 4 MB / 40 MHz DIO）
-- 屏幕：**SSD1306 128×64 OLED（I²C）**
+- 屏幕：**SSD1306 128×64 OLED（I²C）** —— 已实机验证（`panel ready`）
   - `SDA = GPIO21`，`SCL = GPIO22`，地址 **0x3C**，3.3 V 供电
   - 固件在 `main/n1_main.c` 顶部 `OLED_SDA/OLED_SCL/OLED_ADDR` 可改
   - **没有接 OLED 也能工作**：串口打印 `no OLED, gateway still running`，网关/HTTP/UDP 功能照常
 - 串口：CH340（例如 `COM17`，115200 8N1）；`build` 后按 `build/flash_args` 烧录
 
-OLED 显示内容：`TGOS N1`、WiFi 状态与 IP、子设备数量、是否已绑定 TG Home、时间（SNTP 同步后）。
+### OLED UI（`main/n1_ui.c`，`N1-0.2.0` 起）
+
+128×64 单色屏没有图形库，全部用像素/线段/圆角/七段数字等小图元自绘，带开机动画与左右滑动转场：
+
+| 页面 | 内容 |
+|---|---|
+| **启动画面** | `TGOS` 大字 + `N1` 徽标 + `IOT GATEWAY` + 进度条（约 2.2 秒） |
+| **时钟** | 大号七段数字 `HH:MM`（冒号闪烁）、`TUE 12/15` 星期/日期、底部设备数 + `TG HOME` 绑定状态；顶部「TGOS N1」徽标 + 主页/信号图标 + 页指示点 |
+| **天气** | 大号温度（`-1°C` / `12°C`）、天气状况（`OVERCAST`）、`HUM 35%`、`WIND 8KM/H`；数据来自 `wttr.in`（10 分钟刷新，失败显示 `NO WEATHER DATA` 并 60 秒重试） |
+| **设备** | 子设备卡片（在线实心点 / 离线空心点、`LAMP #1` 或 ASCII 设备名、`ONLINE/OFFLINE`）；超过 4 台显示 `+N MORE`；空态提示去 TG Home 配对/接管 |
+| **网络** | SSID、IP、RSSI（dBm + 信号条）、`GATEWAY LINKED/UNBOUND` |
+
+自动轮播：时钟 7s → 天气 5s → 设备 5s → 网络 5s → 时钟；仅当画面像素变化时才刷 I²C，转场为 8 帧滑动（约 200ms）。
+时钟使用 SNTP（`ntp.aliyun.com` / `cn.pool.ntp.org`，时区 `CST-8`）；OLED 亮度对比度沿用 SSD1306 初始化值。
+预览图见 [`ui-preview.png`](ui-preview.png)（与固件 `n1_ui.c` 相同的布局/字体/图元绘制）。
 
 ## 3. 构建与烧录（已验证）
 
@@ -96,8 +110,9 @@ $lines | Set-Content -LiteralPath $csv -Encoding ascii
 
 ## 7. 已知限制 / 待办
 
-- **OLED 未接时**：只打印 `ssd1306: panel does not answer at 0x3C`，网关仍工作；若面板地址不是 0x3C 或接线不是 21/22，改 `n1_main.c` 的 `OLED_SDA/OLED_SCL/OLED_ADDR` 重新编译。
-- **天气**：OLED 目前显示时间/网络/子设备数/绑定状态；天气行尚未接入（需要选定天气源）。
+- **OLED 未接/接线不符时**：只打印 `ssd1306: panel does not answer at 0x3C`，网关仍工作；若面板地址不是 0x3C 或接线不是 21/22，改 `n1_main.c` 的 `OLED_SDA/OLED_SCL/OLED_ADDR` 重新编译。
 - **配网**：没有 AP 配网，改 Wi-Fi 需重新生成 NVS 并写 `0x9000`。
+- **天气**：`wttr.in` 按公网 IP 自动定位，可能和实际城市有偏差；如需固定城市/换数据源，可在 `weather_task()` 里把 URL 改成 `/?format=...` 并加城市参数。天气依赖 N1 能访问外网（DNS + HTTP 80）。
 - **子设备上限**：8 台；子设备必须是实现了 TGOS `/id` `/cmd` `/state` `/bind` `/unbind` + UDP 9999 的设备（台灯 L2 已实测）。
+- **子设备名称**：OLED 字体仅 ASCII；中文设备名在设备页显示为 `LAMP #1`/`KIND #N`（TG Home 仍显示原名）。
 - NVS 中保存的 Wi-Fi/绑定/子设备在重刷 app 时保留；整片擦除后需重新配网、重新绑定 N1 与转交子设备。

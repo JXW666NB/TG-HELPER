@@ -19,6 +19,8 @@ void ssd1306_clear(void);
 void ssd1306_text(int line, const char *text);
 /* Push the internal buffer to the panel. */
 void ssd1306_flush(void);
+/* Push an external 8-page x 128-column framebuffer to the panel (used by n1_ui). */
+void ssd1306_flush_raw(const uint8_t buf[8][128]);
 
 #ifdef __cplusplus
 }

@@ -41,8 +41,10 @@
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
+#include "lwip/netdb.h"
 
 #include "ssd1306.h"
+#include "n1_ui.h"
 
 static const char *TAG = "n1";
 
@@ -50,7 +52,7 @@ static const char *TAG = "n1";
 #define BIND_PORT     1225
 #define N1_NAME       "网关N1"
 #define N1_KIND       "gateway"
-#define N1_FW         "N1-0.1.0"
+#define N1_FW         "N1-0.2.0"
 
 #define MAX_CHILDREN   8
 #define CHILD_NAME     32
@@ -91,6 +93,14 @@ typedef struct {
 
 static child_t s_children[MAX_CHILDREN];
 static int s_child_count;
+
+/* Wi-Fi SSID + weather cache (shown on the OLED UI, filled by weather_task). */
+static char s_ssid[33];
+static bool s_wx_ok;
+static char s_wx_cond[24];
+static char s_wx_temp[8];
+static char s_wx_hum[8];
+static char s_wx_wind[12];
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -339,11 +349,20 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
 
 static int tcp_connect(const char *host, int port)
 {
+    /* Resolve hostnames too (weather uses wttr.in; device targets are IP literals). */
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char portstr[8];
+    snprintf(portstr, sizeof(portstr), "%d", port);
+    if (getaddrinfo(host, portstr, &hints, &res) != 0 || res == NULL) {
+        return -1;
+    }
     struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons((uint16_t)port);
-    dst.sin_addr.s_addr = inet_addr(host);
+    memcpy(&dst, res->ai_addr, sizeof(dst));
+    freeaddrinfo(res);
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         return -1;
@@ -411,6 +430,155 @@ static bool http_get_json(const char *host, int port, const char *path, char *ou
 static bool http_post_json(const char *host, int port, const char *path, const char *body, char *out, size_t out_len)
 {
     return http_call(host, port, "POST", path, body, out, out_len);
+}
+
+/* ------------------------------------------------------- 天气（wttr.in，纯 HTTP） */
+
+/* 只保留可显示的 ASCII；大写；压缩空格；最多保留 maxchars 个字符。 */
+static void wx_sanitize_upper(char *dst, size_t dn, const char *src, int maxchars)
+{
+    if (dn == 0) {
+        return;
+    }
+    size_t o = 0;
+    int chars = 0;
+    bool last_space = false;
+    for (const unsigned char *p = (const unsigned char *)src; *p && chars < maxchars; p++) {
+        if (*p >= 0x80) {
+            continue;
+        }
+        char c = (char)*p;
+        if (c == '\r' || c == '\n' || c == '\t') {
+            c = ' ';
+        }
+        if (c < 0x20 || c > 0x7E) {
+            continue;
+        }
+        if (c == ' ') {
+            if (o == 0 || last_space) {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+            if (c >= 'a' && c <= 'z') {
+                c = (char)(c - 'a' + 'A');
+            }
+        }
+        if (o + 1 < dn) {
+            dst[o++] = c;
+            chars++;
+        }
+    }
+    while (o > 0 && dst[o - 1] == ' ') {
+        o--;
+    }
+    dst[o] = 0;
+}
+
+/* 解析 wttr.in `/?format=%C|%t|%h|%w` 的响应：
+ *   Overcast|-1°C|35%|↘8km/h  ->  cond=OVERCAST temp=-1 hum=35% wind=8KM/H */
+static bool weather_parse(char *body, char *cond, size_t cn, char *temp, size_t tn,
+                          char *hum, size_t hn, char *wind, size_t wn)
+{
+    if (body == NULL || cond == NULL || temp == NULL || hum == NULL || wind == NULL) {
+        return false;
+    }
+    cond[0] = temp[0] = hum[0] = wind[0] = 0;
+    size_t len = strlen(body);
+    while (len > 0 && (body[len - 1] == '\n' || body[len - 1] == '\r' || body[len - 1] == ' ')) {
+        body[--len] = 0;
+    }
+    char *f[4] = {body, NULL, NULL, NULL};
+    int nf = 1;
+    for (char *p = body; *p && nf < 4; p++) {
+        if (*p == '|') {
+            *p = 0;
+            f[nf++] = p + 1;
+        }
+    }
+    if (nf < 4) {
+        return false;
+    }
+    wx_sanitize_upper(cond, cn, f[0], 20);
+
+    const char *t = f[1];
+    while (*t && !((*t >= '0' && *t <= '9') || *t == '-' || *t == '+')) {
+        t++;
+    }
+    size_t ti = 0;
+    if ((*t == '-' || *t == '+') && tn > 1) {
+        if (*t == '-') {
+            temp[ti++] = '-';
+        }
+        t++;
+    }
+    while (*t >= '0' && *t <= '9' && ti < tn - 1) {
+        temp[ti++] = *t++;
+    }
+    temp[ti] = 0;
+
+    const char *h = f[2];
+    while (*h && !(*h >= '0' && *h <= '9')) {
+        h++;
+    }
+    size_t hi = 0;
+    while (*h >= '0' && *h <= '9' && hi < hn - 2) {
+        hum[hi++] = *h++;
+    }
+    if (hi > 0) {
+        hum[hi++] = '%';
+    }
+    hum[hi] = 0;
+
+    const char *w = f[3];
+    while (*w && !(*w >= '0' && *w <= '9')) {
+        w++;
+    }
+    size_t wi = 0;
+    while (*w >= '0' && *w <= '9' && wi < wn - 6) {
+        wind[wi++] = *w++;
+    }
+    if (wi > 0) {
+        snprintf(wind + wi, wn - wi, "KM/H");
+    }
+
+    if (cond[0] == 0) snprintf(cond, cn, "N/A");
+    if (temp[0] == 0) snprintf(temp, tn, "N/A");
+    if (hum[0] == 0) snprintf(hum, hn, "N/A");
+    if (wind[0] == 0) snprintf(wind, wn, "N/A");
+    return true;
+}
+
+static void weather_task(void *arg)
+{
+    (void)arg;
+    while (s_status < 2) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    vTaskDelay(pdMS_TO_TICKS(2500));
+    while (true) {
+        char buf[384];
+        bool ok = http_call("wttr.in", 80, "GET", "/?format=%C|%t|%h|%w", NULL, buf, sizeof(buf));
+        if (ok) {
+            char cond[24], temp[8], hum[8], wind[12];
+            if (weather_parse(buf, cond, sizeof(cond), temp, sizeof(temp),
+                              hum, sizeof(hum), wind, sizeof(wind))) {
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                s_wx_ok = true;
+                snprintf(s_wx_cond, sizeof(s_wx_cond), "%s", cond);
+                snprintf(s_wx_temp, sizeof(s_wx_temp), "%s", temp);
+                snprintf(s_wx_hum, sizeof(s_wx_hum), "%s", hum);
+                snprintf(s_wx_wind, sizeof(s_wx_wind), "%s", wind);
+                xSemaphoreGive(s_lock);
+                ESP_LOGI(TAG, "weather: %s %s %s %s", cond, temp, hum, wind);
+                vTaskDelay(pdMS_TO_TICKS(10 * 60 * 1000));
+                continue;
+            }
+        }
+        ESP_LOGW(TAG, "weather fetch failed, retry in 60s");
+        vTaskDelay(pdMS_TO_TICKS(60 * 1000));
+    }
 }
 
 /* ------------------------------------------------------- 网关动作（adopt/route） */
@@ -920,39 +1088,50 @@ static void start_gateway_http(void)
     ESP_LOGI(TAG, "gateway http on :80 (/gateway/devices /adopt /route /state /remove)");
 }
 
-/* ------------------------------------------------------------------ OLED */
+/* ------------------------------------------------------------------ OLED UI 状态快照 */
 
-static void oled_task(void *arg)
+void n1_ui_snapshot(n1_ui_state_t *out)
 {
-    (void)arg;
-    if (!ssd1306_init(OLED_SDA, OLED_SCL, OLED_ADDR)) {
-        ESP_LOGW(TAG, "no OLED, gateway still running");
-        vTaskDelete(NULL);
+    if (out == NULL) {
         return;
     }
-    while (true) {
-        char line[40];
-        ssd1306_clear();
-        ssd1306_text(0, "TGOS N1");
-        char ip[16];
-        snapshot_ip(ip, sizeof(ip));
-        snprintf(line, sizeof(line), "%s %s", s_status >= 2 ? "WiFi" : "wifi", s_status >= 2 ? ip : "connecting");
-        ssd1306_text(1, line);
-        snprintf(line, sizeof(line), "children: %d", s_child_count);
-        ssd1306_text(3, line);
-        snprintf(line, sizeof(line), "%s", s_bound ? "bound to TG Home" : "waiting for PC");
-        ssd1306_text(4, line);
-        const time_t now = time(NULL);
-        if (now > 1600000000) {
-            struct tm tm_local;
-            localtime_r(&now, &tm_local);
-            snprintf(line, sizeof(line), "%04d/%02d/%02d %02d:%02d",
-                     tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
-                     tm_local.tm_hour, tm_local.tm_min);
-            ssd1306_text(6, line);
+    memset(out, 0, sizeof(*out));
+    out->wifi_status = s_status;
+    snprintf(out->ssid, sizeof(out->ssid), "%s", s_ssid);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(out->ip, sizeof(out->ip), "%s", s_ip);
+    out->bound = s_bound;
+    out->children_count = s_child_count;
+    int n = s_child_count;
+    if (n > N1_UI_MAX_CHILDREN) {
+        n = N1_UI_MAX_CHILDREN;
+    }
+    int online = 0;
+    for (int i = 0; i < n; i++) {
+        snprintf(out->children[i].name, sizeof(out->children[i].name), "%s", s_children[i].name);
+        snprintf(out->children[i].kind, sizeof(out->children[i].kind), "%s", s_children[i].kind);
+        out->children[i].online = s_children[i].online;
+        if (s_children[i].online) {
+            online++;
         }
-        ssd1306_flush();
-        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    for (int i = n; i < s_child_count && i < MAX_CHILDREN; i++) {
+        if (s_children[i].online) {
+            online++;
+        }
+    }
+    out->children_online = online;
+    out->weather_ok = s_wx_ok;
+    snprintf(out->weather_cond, sizeof(out->weather_cond), "%s", s_wx_cond);
+    snprintf(out->weather_temp, sizeof(out->weather_temp), "%s", s_wx_temp);
+    snprintf(out->weather_hum, sizeof(out->weather_hum), "%s", s_wx_hum);
+    snprintf(out->weather_wind, sizeof(out->weather_wind), "%s", s_wx_wind);
+    xSemaphoreGive(s_lock);
+    if (s_status >= 2) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            out->rssi = ap.rssi;
+        }
     }
 }
 
@@ -984,6 +1163,7 @@ void app_main(void)
         ESP_LOGW(TAG, "no wifi credentials in NVS namespace tgos_lan (ssid/pass)");
         return;
     }
+    snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
     nvs_read("tgos_lan", "pass", pass, sizeof(pass));
 
     esp_netif_init();
@@ -1009,5 +1189,6 @@ void app_main(void)
     start_gateway_http();
     start_bind_server();
     xTaskCreate(discovery_task, "n1_disc", 5120, NULL, 4, NULL);
-    xTaskCreate(oled_task, "n1_oled", 3072, NULL, 2, NULL);
+    xTaskCreate(weather_task, "n1_wx", 4608, NULL, 1, NULL);
+    n1_ui_start(OLED_SDA, OLED_SCL, OLED_ADDR);
 }

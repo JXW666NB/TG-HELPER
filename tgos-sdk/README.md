@@ -28,7 +28,7 @@ ESP-IDF 提供实时任务、驱动、Wi-Fi/BLE、协议栈、OTA 与硬件加�
 |---|---|---|---|---|---|
 | **TG GLASS ULTRA 智能眼镜** | ESP32-P4 | ESP32-C5（ESP-Hosted over SDIO） | 0.96" ST7735S，160×80 | ES8311 音频、OV5647 摄像头、PAJ7620 手势 + MPU6050、SD 卡、32 MB PSRAM / 32 MB Flash | `ports/esp32/boards/TGOS_P4`（变体 `C5_WIFI`） |
 | **TG 智能台灯 L2** | ESP32-S3 | 片上 Wi-Fi | 1.8" ST7735S，160×128 | MAX98357A + INMP441、WS2812、舵机、编码器按键 | `ports/esp32/boards/TGOS_S3_L2` |
-| **TG 智能网关 N1** | ESP32 经典版（D0WD-V3，4MB） | 片上 Wi-Fi | 0.96" SSD1306 OLED，128×64（I²C） | 无（纯网关 + OLED 状态屏） | `gateways/N1/`（独立 ESP-IDF 工程，不跑 MicroPython） |
+| **TG 智能网关 N1** | ESP32 经典版（D0WD-V3，4MB） | 片上 Wi-Fi | 0.96" SSD1306 OLED，128×64（I²C） | 无（纯网关 + 时钟/天气/设备/网络四页 UI） | `gateways/N1/`（独立 ESP-IDF 工程，不跑 MicroPython） |
 
 两者共用同一套 usermod：`TGOS_BOARD=L2` 时裁剪掉 P4 专用的摄像头/编码/C5-Hosted 组件，只保留显示、音频、设备管理、LAN 等核心（见 `usermod/micropython.cmake` 与 `tg_board/micropython_l2.cmake`）。
 
