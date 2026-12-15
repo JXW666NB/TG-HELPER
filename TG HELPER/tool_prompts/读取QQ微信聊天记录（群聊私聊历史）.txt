@@ -1,0 +1,24 @@
+# 读取聊天记录
+
+只读工具，仅主人可用。
+
+## QQ
+
+```
+read_qq_chat_history(target_type, target_id, count=50)
+```
+
+- `target_type`: `group` 群聊 / `private` 私聊
+- `target_id`: QQ 群号 / QQ 号
+- `count`: 读取条数，1-300，默认 50
+
+## 微信
+
+```
+read_wechat_chat_history(target, count=50)
+```
+
+- `target`: 微信群名或联系人备注
+- `count`: 读取条数，1-300，默认 50
+
+返回按时间排列的最近消息，包含发送者名称、时间和文本；图片/文件/语音只会显示类型占位，不会下载内容。

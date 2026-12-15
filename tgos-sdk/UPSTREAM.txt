@@ -1,0 +1,4 @@
+MicroPython upstream: https://github.com/micropython/micropython.git
+MicroPython base commit: cbe3d6ae2c8c90a0860d271d1f2eb5a8caf2e958
+ESP-IDF: v5.5.6 (tested with D:\esp\esp-idf-5.5.6, IDF_TOOLS_PATH D:\esp\espressif)
+generated: 2026-12-15 14:43:13

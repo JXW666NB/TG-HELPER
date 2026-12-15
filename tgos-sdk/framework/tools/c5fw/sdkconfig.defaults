@@ -1,0 +1,49 @@
+# TGOS C5 co-processor firmware - our own build of the ESP-Hosted 2.13.1 slave.
+#
+# Iteration 2 of the Bluetooth tuning: stock configuration plus the three scan-related knobs.
+#
+# The previous image failed to bring Bluetooth up at all - esp_hosted_bt_controller_init() answered
+# 257 (ESP_ERR_NO_MEM) - because the controller memory overrides were too generous for the C5. This build
+# carries no overrides, so it should behave exactly like the shipped image; from here the scan-specific
+# knobs are added one at a time and each one is measured on the panel.
+#
+# Device: ESP32-P4-WIFI6-DB, C5 over SDIO.
+
+CONFIG_IDF_TARGET="esp32c5"
+
+# Transport: SDIO to the P4.
+CONFIG_ESP_SDIO_HOST_INTERFACE=y
+
+# Bluetooth on the co-processor.
+CONFIG_ESP_HOSTED_CP_BT=y
+
+# BLE activities: advertising + scanning + a few connections. The stock image is tighter than this,
+# and a scan is refused once the activity slots are gone.
+
+# Reserve controller receive buffers. This is the knob that decides DEFAULT_BT_LE_CTRL_RXBUF_MEM_RESV;
+# without it the scanner has no buffer to receive into and LE Set Scan Parameters fails.
+
+# The slave image carries two OTA slots plus the application, which needs 4 MB. The C5 module on this
+# board has 4 MB; the project default of 2 MB cannot hold the shipped partition table.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+
+# Automatic rollback. The C5 has no USB port of its own: it is reached only through the SDIO link that its own
+# firmware provides, so an image that does not boot cannot be repaired from outside without hardware access.
+# With this enabled the bootloader marks a freshly activated image as "pending verify" and reverts to the previous
+# slot unless the new application calls esp_ota_mark_app_valid_cancel_rollback() after it is really running.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# STEP 3 - free memory instead of reserving more.
+#
+# Step 2 added the scanner's receive-buffer reservation and the controller refused to start at all
+# (esp_hosted_bt_controller_init: 257 = ESP_ERR_NO_MEM), which says the stock image already sits at the memory
+# ceiling: Bluetooth on this C5 has no headroom to give. So the direction is reversed - shrink the buffers sized
+# for throughput and connections, and take the scanner's path that allocates nothing extra.
+CONFIG_BT_LE_SCAN_DUPL=n                 # no duplicate-filter cache
+CONFIG_BT_LE_RXBUF_OPT_ENABLED=n         # plain receive path
+CONFIG_BT_LE_ACL_BUF_COUNT=5             # was 10 x 517 bytes
+CONFIG_BT_LE_HCI_EVT_HI_BUF_COUNT=15     # was 30
+CONFIG_BT_LE_MAX_CONNECTIONS=1           # these glasses hold one phone link
+CONFIG_BT_LE_EXT_ADV_RESERVED_MEMORY_COUNT=1
+CONFIG_BT_LE_CONN_RESERVED_MEMORY_COUNT=1

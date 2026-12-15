@@ -1,14 +1,14 @@
-# TG HELPER v0.2.5 — Your All-in-One AI Assistant / Colleague / Buddy... Call It Whatever You Want
+# TG HELPER v0.2.6 — Your All-in-One AI Assistant / Colleague / Buddy... Call It Whatever You Want
 
 <p align="center">
   <strong>Desktop-level AI Agent — File Operations · Browser Automation · IoT Hub · QQ Bot · Proactive Intelligence</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.5-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-0.2.6-blue" alt="version">
   <img src="https://img.shields.io/badge/python-3.9+-green" alt="python">
   <img src="https://img.shields.io/badge/license-MIT-orange" alt="license">
-  <img src="https://img.shields.io/badge/tools-70+-brightgreen" alt="tools">
+  <img src="https://img.shields.io/badge/tools-130+-brightgreen" alt="tools">
   <img src="https://img.shields.io/badge/Gitee-JXW666NB-red" alt="github">
 </p>
 
@@ -35,7 +35,7 @@ You say, "Shit, I left the AC on," and it turns it off via IoT, then sends you a
 - 📱 **Deep QQ Bot Integration** — Hook up your own QQ account. Auto-download and analyze images/videos, probabilistic group-chat replies (even with voice), auto-accept friend requests.
 - 🎨 **17 Skins** — From dark mode to pink pastel cuteness. Go as flamboyant as you want.
 - 🔒 **Fully Local** — All data, memories, and config files live on your hard drive. The AI won't steal your stuff (unless you tell it to).
-- 🛠️ **70+ Tools** — File management, office automation, embedded development (Arduino flashing), multimedia editing, keyboard/mouse simulation, Git operations… you name it.
+- 🛠️ **130+ Tools** — File management, office automation, embedded development (Arduino flashing), multimedia editing, keyboard/mouse simulation, Git operations… you name it.
 
 ---
 
@@ -78,10 +78,19 @@ On first launch, a setup wizard will pop up — fill in your API key (the kind t
   "ai_model": "deepseek-chat",
   "local_model": "qwen2.5:7b",
   "main_model_type": "cloud",
+  "tool_call_mode": "auto",
   "max_tokens": 2000,
   "temperature": 1.0
 }
 ```
+
+`tool_call_mode` controls how the Agent calls tools:
+
+- `auto` (default) — cloud models use standard OpenAI `tools` / `tool_calls`; if the endpoint rejects tools, the current task automatically falls back to the legacy JSON protocol.
+- `native` — always use standard function calling.
+- `json` — always use the legacy `<think>/<final>` JSON protocol (local Ollama/GGUF, old gateways, debugging).
+
+It can also be overridden per session with the `TG_TOOL_CALL_MODE` environment variable, or switched in **Settings → API → Tool Call Protocol** in the Web UI. See [docs/tg_helper.zh-CN.md](TG%20HELPER/docs/tg_helper.zh-CN.md) for details.
 
 ---
 
@@ -183,26 +192,29 @@ This thing can control your computer — **don't mess around on devices containi
 
 ```
 TG HELPER/
-├── TG HELPER.py              # Launcher (dependency check + env config + start GUI)
-├── main_gui.py               # Main GUI AgentGUI (chat + settings + integrates all subsystems)
-├── agent.py                  # AI conversation loop (LLM calls + JSON parsing + tool dispatch)
-├── tools.py                  # 🔧 70+ tool functions (the core of the entire project)
+├── TG HELPER.py              # Launcher (dependency check + env config + start Web UI)
+├── web_api_server.py         # Flask Web API + SSE streaming + pywebview host
+├── web_ui/                   # Web UI (index.html + app.css/app.js + tghome.html/tghome.css/tghome.js)
+├── agent.py                  # AI conversation loop (native tool calling + JSON fallback)
+├── tool_schema.py            # Auto-generated OpenAI tool schemas + parallel-safety table
+├── tools.py                  # 🔧 130+ tool functions (the core of the entire project)
+├── subagents.py              # Sub-agent (scout/engineer/probe) system
+├── multi_agent_v2.py         # Multi-agent collaboration scheduler
+├── shop_engine.py            # JD/Taobao/PDD persistent-login shopping engine
+├── wechat_onebot.py          # WeChat OneBot v11 bridge
 ├── memory.py                 # Three-tier memory system + full-text search + vector store
 ├── config.py                 # Global configuration
 ├── config_manager.py         # First-run configuration wizard
-├── tg_home.py                # Independent IoT device management window
 ├── IOT_manager.py            # IoT device manager (MQTT/TCP/UDP)
 ├── smart_inspector.py        # Proactive intelligent inspection
 ├── qq_bot.py                 # QQ Bot WebSocket handler
 ├── task_scheduler.py         # Scheduled task scheduler
 ├── skill_manager.py          # Skill package manager
-├── multi_agent.py            # Multi-Agent collaboration (reserved)
-├── api_server.py             # Flask API server
+├── api_server.py             # TG Home standalone API server
 ├── builtin_servers.py        # Built-in MQTT/TCP servers
 ├── hardware_detector.py      # Hardware detection + model recommendation
 ├── local_llm.py              # Local model inference
 ├── local_model_manager.py    # Local model download/management
-├── gui_handlers.py           # GUI settings page builder functions
 ├── plugin_base.py            # Old plugin base class
 ├── plugin_manager.py         # Old plugin manager
 ├── plugin_v2/                # 🧩 New plugin system V2
@@ -214,21 +226,42 @@ TG HELPER/
 │   ├── adapters/             # Third-party adapters
 │   ├── converter/            # AI plugin translator
 │   └── compat/               # Backward compatibility
-├── AI personalities/         # Personality configs
-│   ├── TGAI/                 # Default personality
-│   ├── Tage/                 # Warm-guy personality
-│   └── Ai/                   # Tsundere personality
+├── AI人格/                   # Personality configs (TGAI / 塔戈 / 艾依 / 莲藕LL / 水鱼PyLab)
 ├── tool_prompts/             # Tool category prompts
 ├── device_configs/           # IoT device persistence
+├── docs/                     # Integration docs (zh-CN / en)
+├── tests/                    # Reproducible tests (native tool calling)
 ├── plugins/                  # Old plugins
 ├── screenshots/              # Screenshot storage
 ├── downloads/                # Downloaded files
 ├── icon/                     # Icon resources
+├── tgos-sdk/                 # TGOS developer framework (ESP-IDF + MicroPython firmware framework, board template, build scripts)
 ├── requirements.txt          # Python dependencies
 ├── LICENSE                   # MIT License
 ├── README.md                 # The thing you're reading right now
 └── THIRD_PARTY_NOTICES.md    # Third-party dependencies + license notices
 ```
+
+---
+
+## 🧩 TGOS Developer Framework
+
+**TG HELPER v0.2.6** ships the **TGOS SDK** in [`tgos-sdk/`](tgos-sdk/README.md) — the same firmware framework that runs TG GLASS ULTRA (ESP32-P4) and the TG smart lamp L2 (ESP32-S3), packaged for developers who want to build their own TGOS IoT devices / terminals.
+
+- **RTOS + MicroPython fused**: ESP-IDF v5.5.6 / FreeRTOS for real-time tasks, drivers, Wi-Fi/BLE, OTA and AI; MicroPython for Python applications (`/sd/Apps/<id>/app.py`); TGOS C components (`tg_display`, `tg_audio`, `tg_input`, `tg_net`, `tg_lan`, `tg_portal`, `tg_ota`, `tg_assistant`, ...) expose device capabilities.
+- **Board-config driven**: change board headers / `sdkconfig` / partition table / CMake component list to adapt different chips, screens (ST7735S 160x80 / 160x128; extendable to ST7789/ILI9341...), controllers and peripherals (ES8311, MAX98357A, PAJ7620, MPU6050, OV5647, SD card, WS2812, servo...).
+- **Batteries included**: `tgos-sdk/tools/setup.ps1` (fetch MicroPython base + apply overlay + submodules), `build.ps1` (auto-detect ESP-IDF and build/flash), board template in `tgos-sdk/examples/boards/TGOS_TEMPLATE/`, prebuilt `mpy-cross.exe`, and docs (`ARCHITECTURE`, `PORTING`, `BUILD`, `APP_DEVELOPMENT`).
+- **UI entry**: Sidebar -> *AI 硬件* -> *TGOS 开发者框架* card (status, open folder, open docs).
+
+Quick start:
+
+```powershell
+cd tgos-sdk
+.\tools\setup.ps1 -MpyPath D:\esp\micropython -IdfPath D:\esp\esp-idf-5.5.6
+.\tools\build.ps1 -Board TGOS_P4 -Variant C5_WIFI -MpyPath D:\esp\micropython -IdfPath D:\esp\esp-idf-5.5.6
+```
+
+See [`tgos-sdk/README.md`](tgos-sdk/README.md), [`docs/ARCHITECTURE.md`](tgos-sdk/docs/ARCHITECTURE.md), [`docs/PORTING.md`](tgos-sdk/docs/PORTING.md), [`docs/BUILD.md`](tgos-sdk/docs/BUILD.md) and [`docs/APP_DEVELOPMENT.md`](tgos-sdk/docs/APP_DEVELOPMENT.md).
 
 ---
 
@@ -300,7 +333,8 @@ This project uses a large number of third-party open-source software; for the fu
 ## 🔗 Links
 
 - 📦 Gitee: https://gitee.com/JXWNB666/TG_HELPER
-- 📖 [User Manual](./TG%20HELPER%20V0.1.5用户手册.docx)
+- 🧩 [TGOS Developer Framework (tgos-sdk/)](./tgos-sdk/README.md)
+- 📖 [User Manual](./TG%20HELPER%20V0.2.5用户手册.docx)
 - 📋 [Third-Party Notices](./THIRD_PARTY_NOTICES.md)
 
 

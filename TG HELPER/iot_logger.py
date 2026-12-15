@@ -34,7 +34,12 @@ class IOTLogger:
         else:
             self.logs = []
 
+    _max_logs = 5000  # 最多保留 5000 条日志
+
     def _save_logs(self):
+        # 限制日志数量防止文件无限增长
+        if len(self.logs) > self._max_logs:
+            self.logs = self.logs[-self._max_logs:]
         with open(self.log_file, 'w', encoding='utf-8') as f:
             json.dump(self.logs, f, indent=2, ensure_ascii=False)
 

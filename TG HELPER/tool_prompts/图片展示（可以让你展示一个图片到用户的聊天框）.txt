@@ -1,0 +1,25 @@
+# 图片展示（截图 / 浏览器截屏 / AI 生成图 / 展示图片给用户）
+
+## 适用工具
+
+### show_image(path)
+把一张本地图片直接展示给用户看（聊天框会立即显示图片缩略图，用户点击后可在文件管理器中打开原图）。
+- path: 本地图片文件路径（支持 png / jpg / jpeg / gif / bmp / webp）
+- 用法示例：
+  - `show_image(path="C:/Users/me/Pictures/photo.png")`
+  - `show_image(path="./downloads/images/logo.png")`
+
+## 聊天框会自动显示图片的场景（无需额外操作）
+
+1. **屏幕截图**：使用 `screenshot` / `app_screenshot` 截屏后，截图会自动显示在聊天框。
+2. **浏览器操作**：执行 `browser_click` / `browser_type` / `browser_navigate` 等浏览器操作后，会自动截屏显示操作后的页面（缓存图，程序关闭后删除）。
+3. **浏览器截图**：使用 `browser_screenshot` / `browser_screenshot_full_page` 后自动显示。
+4. **AI 生成图片**：使用 `generate_image`（文生图/图生图）后，生成的图片会自动显示。
+5. **图片编辑**：使用 `edit_image` 处理后自动显示结果图。
+6. **浏览器下载图片**：`browser_download_images` 下载成功后自动显示。
+
+## 使用建议
+
+- 当用户想看某张图片、或需要确认某个视觉结果时，优先使用 `show_image` 主动展示。
+- 展示图片后，可以用简短文字说明图片内容或下一步建议。
+- 若图片文件不存在，工具会返回错误提示，请先确认路径再展示。

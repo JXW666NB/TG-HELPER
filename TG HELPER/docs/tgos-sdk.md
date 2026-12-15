@@ -1,0 +1,33 @@
+# TGOS 开发者框架（tgos-sdk）
+
+TG HELPER v0.2.6 起随仓库附带 [`tgos-sdk/`](../../tgos-sdk/README.md)：一套 **RTOS（ESP-IDF / FreeRTOS）+ MicroPython 内核融合** 的物联网设备 / 智能终端固件框架，与 TG 智能眼镜（ESP32-P4）和 TG 智能台灯 L2（ESP32-S3）用的是同一套代码。
+
+## 快速入口
+
+| 文档 | 内容 |
+|---|---|
+| [`tgos-sdk/README.md`](../../tgos-sdk/README.md) | 框架概览、目录、快速开始、参考设备 |
+| [`docs/ARCHITECTURE.md`](../../tgos-sdk/docs/ARCHITECTURE.md) | 架构、启动流程、组件清单、关键约束 |
+| [`docs/PORTING.md`](../../tgos-sdk/docs/PORTING.md) | 适配新芯片 / 屏幕 / 控制器 / 外设 |
+| [`docs/BUILD.md`](../../tgos-sdk/docs/BUILD.md) | 环境、脚本、构建/刷机、常见问题 |
+| [`docs/APP_DEVELOPMENT.md`](../../tgos-sdk/docs/APP_DEVELOPMENT.md) | Python 应用、资源仲裁、TGOS 设备联网与控制 |
+
+## 在 TG HELPER 里
+
+侧边栏 → **AI 硬件** → **🧩 TGOS 开发者框架** 卡片：
+
+- 查看 SDK 版本 / 框架文件数 / 参考板级 / 文档数量 / 路径；
+- 一键打开 `tgos-sdk/` 目录；
+- 一键打开框架说明、适配指南、构建说明。
+
+## 三条命令开始构建
+
+```powershell
+cd tgos-sdk
+.\tools\setup.ps1 -MpyPath D:\esp\micropython -IdfPath D:\esp\esp-idf-5.5.6
+.\tools\build.ps1 -Board TGOS_P4 -Variant C5_WIFI -MpyPath D:\esp\micropython -IdfPath D:\esp\esp-idf-5.5.6
+```
+
+台灯：`-Board TGOS_S3_L2`（无 `-Variant`）。刷机加 `-Flash -Port COM8`（端口按实际改）。
+
+> 发布包（`TG HELPER V0.2.6` 目录 / zip）里 `tgos-sdk/` 与 `TG_HELPER.exe` 并列；单独拿到 exe 时 SDK 也内嵌在 exe 中（`TGOS_SDK_DIR` 可覆盖定位）。

@@ -1,3 +1,4 @@
+from __future__ import annotations
 import json
 import os
 import socket
@@ -112,6 +113,11 @@ class IOTManager:
         self.tcp_threads: Dict[str, threading.Thread] = {}
         self.tcp_running: Dict[str, bool] = {}
 
+        # UDP监听管理
+        self.udp_sockets: Dict[str, socket.socket] = {}
+        self.udp_threads: Dict[str, threading.Thread] = {}
+        self.udp_running: Dict[str, bool] = {}
+
         self.ai_callback = None
 
         self._load_all()
@@ -203,6 +209,23 @@ class IOTManager:
             return True
         return False
 
+    def update_device(self, name: str, updates: dict) -> bool:
+        """修改设备配置，仅更新传入的字段"""
+        dev = self.devices.get(name)
+        if not dev:
+            return False
+        if 'new_name' in updates and updates['new_name'] != name:
+            if updates['new_name'] in self.devices:
+                return False  # 新名称已存在
+            del self.devices[name]
+            dev.name = updates['new_name']
+            self.devices[dev.name] = dev
+        for key in ('params', 'on_msg', 'off_msg', 'presets', 'notes', 'device_type', 'protocol'):
+            if key in updates:
+                setattr(dev, key, updates[key])
+        self._save_devices()
+        return True
+
     def get_device(self, name: str) -> Optional[IOTDevice]:
         return self.devices.get(name)
 
@@ -241,6 +264,13 @@ class IOTManager:
             return True
         return False
 
+    def get_sensors(self) -> List[Dict]:
+        """返回全部传感器完整配置"""
+        return [s.to_dict() for s in self.sensors.values()]
+
+    def get_sensor(self, name: str) -> Optional[IOTSensor]:
+        return self.sensors.get(name)
+
     # -------------------- 触发器管理 API --------------------
     def add_trigger(self, trigger_data: dict) -> bool:
         import time
@@ -262,6 +292,23 @@ class IOTManager:
     def get_triggers(self) -> List[Dict]:
         return [t.to_dict() for t in self.triggers.values()]
 
+    def update_trigger(self, name: str, updates: dict) -> bool:
+        """修改触发器配置，仅更新传入的字段（含任务列表/启停/改名）"""
+        trig = self.triggers.get(name)
+        if not trig:
+            return False
+        if 'new_name' in updates and updates['new_name'] != name:
+            if updates['new_name'] in self.triggers:
+                return False  # 新名称已存在
+            del self.triggers[name]
+            trig.name = updates['new_name']
+            self.triggers[trig.name] = trig
+        for key in ('sensor_name', 'match_pattern', 'tasks', 'enabled'):
+            if key in updates:
+                setattr(trig, key, updates[key])
+        self._save_triggers()
+        return True
+
     # -------------------- 设备控制核心 --------------------
     def send_to_device(self, device_name: str, command: str) -> str:
         dev = self.get_device(device_name)
@@ -280,22 +327,30 @@ class IOTManager:
             matched = False
             for preset in dev.presets:
                 if preset['name'] == command or str(preset.get('index', '')) == command:
-                    raw_msg = preset['msg']
-                    matched = True
-                    break
+                    if preset.get('msg'):
+                        raw_msg = preset['msg']
+                        matched = True
+                        break
+                    else:
+                        print(f"[IOT] 预设 '{preset['name']}' 指令内容为空，已跳过")
             if not matched:
                 raw_msg = command
 
         if not raw_msg:
-            return f"错误：无法生成指令（设备 '{device_name}'）"
+            preset_names = [p['name'] for p in dev.presets] if dev.device_type == 'complex' else []
+            return f"错误：无法生成指令（设备 '{device_name}'，收到命令: '{command}'，可用预设: {preset_names}）"
 
         try:
             if dev.protocol == 'udp':
                 result = self._send_udp(dev.params.get('ip'), dev.params.get('port'), raw_msg)
             elif dev.protocol == 'tcp':
                 result = self._send_tcp(dev.params.get('ip'), dev.params.get('port'), raw_msg)
+            elif dev.protocol == 'serial':
+                result = self._send_serial(dev.params.get('port'), dev.params.get('baud'), raw_msg)
             elif dev.protocol == 'mqtt':
                 result = self._send_mqtt(dev.params.get('topic'), raw_msg, dev.params)
+            elif dev.protocol == 'tgos':
+                result = self._send_tgos(dev.params.get('ip'), raw_msg)
             else:
                 result = f"错误：不支持的协议 '{dev.protocol}'"
             # 记录日志
@@ -307,6 +362,39 @@ class IOTManager:
             from iot_logger import iot_logger
             iot_logger.log_device_command(device_name, command, error_msg, dev.protocol)
             return error_msg
+
+    def _send_serial(self, port: str, baud: int, message: str) -> str:
+        """Send a command over a USB serial port.
+
+        The TT controller is plugged into the PC over USB rather than reachable on the network, so its transport is
+        serial. Bytes are written verbatim; whether the controller answers is outside what this can prove."""
+        try:
+            import serial
+        except Exception as e:
+            return f"serial unavailable: {e}"
+        try:
+            with serial.Serial(port, int(baud or 115200), timeout=0.6, write_timeout=1.5) as sp:
+                payload = (message + "\r\n").encode("utf-8", "replace")
+                n = sp.write(payload)
+                sp.flush()
+                reply = sp.read(128)
+            text = reply.decode("utf-8", "replace").strip() if reply else ""
+            if text:
+                return f"serial ok, wrote {n} bytes to {port}, reply: {text}"
+            return f"serial ok, wrote {n} bytes to {port}, no reply"
+        except Exception as e:
+            return f"serial failed on {port}: {e}"
+
+    def _send_tgos(self, ip, msg):
+        """TGOS 设备：通过 TGH 的 TGOS 通道（tgos_hub.command）发送设备自述协议里的指令。"""
+        try:
+            import tgos_hub
+            res = tgos_hub.command(str(ip), msg)
+            if isinstance(res, dict) and res.get("ok"):
+                return "TGOS 已执行 %s -> %s" % (msg, json.dumps(res, ensure_ascii=False))
+            return "TGOS 发送失败: %s" % str(res)[:160]
+        except Exception as e:
+            return "TGOS 发送失败: %s" % str(e)[:160]
 
     def _send_udp(self, ip, port, msg):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -334,10 +422,14 @@ class IOTManager:
         try:
             client.connect(broker, port, 60)
             client.publish(topic, msg)
-            client.disconnect()
             return f"MQTT 已发布到 {topic} -> {msg}"
         except Exception as e:
             return f"MQTT 发送失败：{str(e)}"
+        finally:
+            try:
+                client.disconnect()
+            except:
+                pass
 
     # -------------------- 传感器监听核心 --------------------
     def _start_sensor_listeners(self):
@@ -346,10 +438,13 @@ class IOTManager:
 
     def _start_sensor_listener(self, sensor: IOTSensor):
         name = sensor.name
-        if name in self.mqtt_running or name in self.tcp_running:
+        if name in self.mqtt_running or name in self.tcp_running or name in self.udp_running:
             return
         if sensor.protocol == 'udp':
-            threading.Thread(target=self._udp_sensor_listener, args=(sensor,), daemon=True).start()
+            self.udp_running[name] = True
+            thread = threading.Thread(target=self._udp_sensor_listener, args=(sensor,), daemon=True)
+            self.udp_threads[name] = thread
+            thread.start()
         elif sensor.protocol == 'tcp':
             threading.Thread(target=self._tcp_sensor_listener, args=(sensor,), daemon=True).start()
         elif sensor.protocol == 'mqtt':
@@ -384,6 +479,18 @@ class IOTManager:
             self.tcp_servers.pop(sensor_name, None)
             self.tcp_threads.pop(sensor_name, None)
             self.tcp_running.pop(sensor_name, None)
+        if sensor_name in self.udp_running:
+            self.udp_running[sensor_name] = False
+            if sensor_name in self.udp_sockets:
+                try:
+                    self.udp_sockets[sensor_name].close()
+                except:
+                    pass
+            if sensor_name in self.udp_threads:
+                self.udp_threads[sensor_name].join(timeout=2)
+            self.udp_sockets.pop(sensor_name, None)
+            self.udp_threads.pop(sensor_name, None)
+            self.udp_running.pop(sensor_name, None)
 
     def _stop_all_listeners(self):
         """停止所有传感器监听器"""
@@ -401,6 +508,7 @@ class IOTManager:
         port = int(sensor.params.get('port', 0))
         if port == 0:
             print(f"[传感器 {sensor.name}] 端口为0，跳过监听")
+            self.udp_running.pop(sensor.name, None)
             return
         if ip == '255.255.255.255' or ip == '':
             ip = '0.0.0.0'
@@ -408,19 +516,28 @@ class IOTManager:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((ip, port))
+            sock.settimeout(1.0)
+            self.udp_sockets[sensor.name] = sock
             print(f"[传感器 {sensor.name}] UDP 监听 {ip}:{port}")
         except Exception as e:
             print(f"[传感器 {sensor.name}] UDP 绑定失败: {e}")
+            self.udp_running.pop(sensor.name, None)
             return
-        while True:
+        while self.udp_running.get(sensor.name, False):
             try:
                 data, addr = sock.recvfrom(1024)
                 msg = data.decode('utf-8')
                 print(f"[传感器 {sensor.name}] 收到: {msg}")
                 self._on_sensor_message(sensor.name, msg, source_addr=addr)
+            except socket.timeout:
+                continue
             except Exception as e:
                 print(f"[传感器 {sensor.name}] UDP 错误: {e}")
                 break
+        try:
+            sock.close()
+        except:
+            pass
 
     # ---------- TCP ----------
     def _tcp_sensor_listener(self, sensor: IOTSensor):
@@ -462,8 +579,10 @@ class IOTManager:
                 self._on_sensor_message(sensor_name, msg, source_conn=conn)
         except Exception as e:
             print(f"[传感器 {sensor_name}] TCP 接收错误: {e}")
-        finally:
-            conn.close()
+            try:
+                conn.close()
+            except:
+                pass
 
     # ---------- MQTT ----------
     def _mqtt_sensor_listener(self, sensor: IOTSensor):
@@ -537,7 +656,13 @@ class IOTManager:
         """
         sensor = self.sensors.get(sensor_name)
         if not sensor:
+            if source_conn:
+                try:
+                    source_conn.close()
+                except:
+                    pass
             return
+        tcp_conn_used_for_reply = False
         try:
             from iot_logger import iot_logger
             iot_logger.log_sensor_message(sensor_name, message, sensor.protocol, source_topic or "")
@@ -553,13 +678,6 @@ class IOTManager:
             if trigger.match_pattern and trigger.match_pattern not in message:
                 continue
 
-            self._current_source = {
-                'sensor_name': sensor_name,
-                'message': message,
-                'addr': source_addr,
-                'conn': source_conn,
-                'topic': source_topic
-            }
             try:
                 from iot_logger import iot_logger
                 iot_logger.log_trigger_triggered(trigger.name, sensor_name, message)
@@ -583,6 +701,7 @@ class IOTManager:
                             elif protocol == 'tcp':
                                 def reply_callback(reply_text):
                                     self._send_reply_to_source(sensor_name, reply_text, source_conn=source_conn)
+                                tcp_conn_used_for_reply = True
                             elif protocol == 'mqtt':
                                 def reply_callback(reply_text):
                                     self._send_reply_to_source(sensor_name, reply_text, source_topic=source_topic)
@@ -611,7 +730,12 @@ class IOTManager:
             inspector.schedule_inspection_after(delay_seconds, reason="post_trigger")
             print(f"[触发器 {trigger.name}] 已触发，将在 {delay_seconds} 秒后执行巡检")
 
-            self._current_source = None
+        # 如果TCP连接未被用于回复，则在此关闭
+        if source_conn and not tcp_conn_used_for_reply:
+            try:
+                source_conn.close()
+            except:
+                pass
 
     def _send_reply_to_source(self, sensor_name: str, reply_text: str, source_addr=None, source_conn=None, source_topic=None):
         """将 AI 回复发送回原始传感器（设备）"""

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TG HELPER</string>
+    <string name="accessibility_service_desc">TG HELPER 无障碍助手：让 AI 读取屏幕控件并执行点击、滑动、输入等操作。</string>
+</resources>

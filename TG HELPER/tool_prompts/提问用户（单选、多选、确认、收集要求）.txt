@@ -1,0 +1,24 @@
+# 提问用户（单选、多选、确认、收集要求）
+
+## 适用工具
+
+### ask_user(question, options, allow_multiple, allow_text, timeout)
+向用户提问并等待回答。聊天框会渲染单选/多选表单，用户鼠标点击确认后返回结果。
+
+- `question`: 问题文本（必填）
+- `options`: 选项列表，如 `["方案A", "方案B", "方案C"]`；单选显示为 radio，多选显示为 checkbox；不传则纯文本输入
+- `allow_multiple`: True=多选，False=单选（默认）
+- `allow_text`: 是否允许用户自由文本补充（默认 True）
+- `timeout`: 等待超时秒数（默认600，用户不回答自动取消）
+
+## 用法示例
+- `ask_user(question="你想执行哪个方案？", options=["方案A：下载视频", "方案B：搜索资料", "方案C：生成报告"])`
+- `ask_user(question="请选择要展示的图片（可多选）", options=["艾琳.jpg", "煌纪.jpg", "小寄.jpg"], allow_multiple=True)`
+- `ask_user(question="请输入你的账号密码，或告诉我要做什么")`
+- `ask_user(question="是否继续执行？", options=["继续", "停止"])`
+
+## 使用建议
+- 需要用户拍板/提供信息时优先提问，不要擅自替用户做重大决定。
+- 用户确认后，工具返回用户的选择、补充文本和额外要求，按用户回答继续执行。
+- ⚠️ **ask_user 必须单独调用**（会阻塞等待用户回答），绝对不要放进并行 actions 列表。
+- 不要频繁提问打扰用户：一次任务最多问 1-2 次，能自己决定的小事自己决定。

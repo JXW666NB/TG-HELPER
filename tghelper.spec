@@ -121,6 +121,7 @@ datas = [
     ('skills', 'skills'),
     ('model_recommendations.json', '.'),
     ('AI人格', 'AI人格'),
+    ('tgos-sdk', 'tgos-sdk'),
 ]
 
 # 二进制文件

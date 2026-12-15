@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>TG HELPER</title>
+<link rel="stylesheet" href="app.css?v=202612102102">
+</head>
+<body>
+
+<!-- 服务离线提示 -->
+<div class="offline-banner" id="offlineBanner">⚠️ API 服务未运行：请双击启动「TG HELPER.py」或执行 python web_api_server.py</div>
+
+<!-- 顶栏 -->
+<div class="topbar">
+  <div class="logo"><img id="logoImg" src="" alt="" onerror="this.style.display='none'"><span id="logoText">TG</span></div>
+  <div class="tb-title">TG HELPER</div>
+  <div class="tb-model ok" id="tbModel"><span class="st"></span><span id="tbModelText">连接中…</span></div>
+  <div class="tb-persona" id="tbPersona" title="切换人格"></div>
+  <div class="tb-btns">
+    <button class="icon-btn" id="btnHome">🏠 TG Home</button>
+    <button class="icon-btn" id="btnFun">🔥 热闹模式</button>
+    <button class="icon-btn" id="btnTheme">🎨 主题</button>
+    <button class="icon-btn" id="btnSettings">⚙️ 设置</button>
+    <button class="icon-btn" id="btnClear">🧹 清空</button>
+  </div>
+</div>
+
+<!-- 聊天区 -->
+<div class="chat" id="chat">
+  <div class="chat-inner" id="chatInner">
+    <div class="welcome" id="welcome">
+      <div class="w-logo"><img id="welcomeLogoImg" src="" alt="" onerror="this.style.display='none'"><span id="welcomeLogoSpan">TG</span></div>
+      <h1 id="welcomeTitle">TGAI</h1>
+      <p>你好世界！有什么可以帮你吗！</p>
+    </div>
+  </div>
+</div>
+
+<!-- 输入区 -->
+<div class="inputbar">
+  <div class="input-wrap">
+    <textarea id="input" placeholder="输入消息… (Enter 发送, Shift+Enter 换行)" rows="1"></textarea>
+    <button class="send-btn" id="sendBtn">➤</button>
+  </div>
+  <div class="input-hint" id="inputHint"></div>
+</div>
+
+<!-- 设置抽屉 -->
+<div class="drawer-mask" id="drawerMask"></div>
+<div class="drawer" id="drawer">
+  <div class="d-head"><h2>⚙️ 设置</h2><button class="d-close" id="drawerClose">✕</button></div>
+  <div class="d-body">
+    <div class="d-tabs">
+      <button class="d-tab active" data-tab="api">API</button>
+      <button class="d-tab" data-tab="qq">QQ</button>
+      <button class="d-tab" data-tab="security">安全</button>
+      <button class="d-tab" data-tab="skills">技能</button>
+      <button class="d-tab" data-tab="plugins">插件</button>
+      <button class="d-tab" data-tab="tasks">任务</button>
+      <button class="d-tab" data-tab="persona">人格</button>
+      <button class="d-tab" data-tab="general">通用</button>
+      <button class="d-tab" data-tab="models">本地模型</button>
+      <button class="d-tab" data-tab="model_selector">模型选择</button>
+      <button class="d-tab" data-tab="multiagent">多Agent</button>
+      <button class="d-tab" data-tab="hardware">AI硬件</button>
+      <button class="d-tab" data-tab="bridge">手机桥接</button>
+    </div>
+
+    <!-- ① API 设置 -->
+    <div class="d-tabpage" id="tab-api">
+      <div class="section-title">主 AI 配置</div>
+      <div class="form-row"><label>引擎类型</label>
+        <select id="cfg_main_model_type"><option value="cloud">云端</option><option value="local">本地 (Ollama)</option></select></div>
+      <div class="form-row"><label>API Key</label><input type="password" id="cfg_ai_api_key" placeholder="sk-..."></div>
+      <div class="form-row"><label>Base URL</label><input type="text" id="cfg_ai_base_url"></div>
+      <div class="form-row"><label>模型名称</label><input type="text" id="cfg_ai_model"></div>
+      <div class="form-row"><label>工具调用协议</label>
+        <select id="cfg_tool_call_mode">
+          <option value="auto">自动（推荐：优先标准 function calling，接口不支持时自动回退）</option>
+          <option value="native">强制标准 function calling</option>
+          <option value="json">兼容模式（旧 JSON 文本协议）</option>
+        </select></div>
+      <div class="form-row"><label>本地模型 (Ollama)</label><input type="text" id="cfg_local_model" placeholder="qwen2.5:7b"></div>
+      <div style="display:flex;gap:8px">
+        <div class="form-row" style="flex:1"><label>Max Tokens</label><input type="number" id="cfg_max_tokens" min="256" step="256"></div>
+        <div class="form-row" style="flex:1"><label>Temperature</label><input type="number" id="cfg_temperature" min="0" max="2" step="0.1"></div>
+      </div>
+      <div class="section-title">🧠 深度思考</div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_model_supports_thinking"> 当前模型支持深度思考 (reasoning)</label></div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_deepseek_thinking"> 启用深度思考</label></div>
+      <div class="form-row"><label>推理强度</label>
+        <select id="cfg_deepseek_effort"><option value="high">高 high（推荐）</option><option value="max">最大 max</option></select></div>
+      <div class="form-row"><label>上下文窗口</label>
+        <select id="cfg_deepseek_ctx">
+          <option value="16384">16K</option><option value="32768">32K</option><option value="65536">64K（推荐）</option>
+          <option value="131072">128K</option><option value="262144">256K</option><option value="524288">512K</option><option value="1048576">1M</option>
+        </select></div>
+      <div class="section-title">💰 费用统计</div>
+      <div class="form-row"><label>货币单位</label>
+        <select id="cfg_cost_currency"><option value="CNY">人民币 ¥（DeepSeek 国内）</option><option value="USD">美元 $</option></select></div>
+      <div style="display:flex;gap:8px">
+        <div class="form-row" style="flex:1"><label>输入价 /百万token</label><input type="number" id="cfg_cost_in" min="0" step="0.01"></div>
+        <div class="form-row" style="flex:1"><label>输出价 /百万token</label><input type="number" id="cfg_cost_out" min="0" step="0.01"></div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <div class="form-row" style="flex:1"><label>缓存命中价 /百万token</label><input type="number" id="cfg_cost_cache" min="0" step="0.01"></div>
+        <div class="form-row" style="flex:1"><label>累计总消费</label><input type="text" id="cfg_cost_total" readonly style="background:var(--panel)"></div>
+      </div>
+      <div class="section-title">多模态备用模型</div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_multimodal_enabled"> 启用备用模型</label></div>
+      <div class="form-row"><label>API Key</label><input type="password" id="cfg_multimodal_key"></div>
+      <div class="form-row"><label>Base URL</label><input type="text" id="cfg_multimodal_url"></div>
+      <div class="form-row"><label>模型</label><input type="text" id="cfg_multimodal_model"></div>
+      <div class="section-title">📧 邮箱</div>
+      <div class="form-row"><label>SMTP 服务器</label><input type="text" id="cfg_email_smtp"></div>
+      <div style="display:flex;gap:8px">
+        <div class="form-row" style="flex:1"><label>端口</label><input type="number" id="cfg_email_port"></div>
+        <div class="form-row" style="flex:1"><label>账号</label><input type="text" id="cfg_email_user"></div>
+      </div>
+      <div class="form-row"><label>密码</label><input type="password" id="cfg_email_pass"></div>
+      <div class="section-title">🔎 Google 搜索</div>
+      <div class="form-row"><label>API Key</label><input type="password" id="cfg_google_key"></div>
+      <div class="form-row"><label>CSE ID</label><input type="text" id="cfg_google_cse"></div>
+      <div class="section-title">🎨 AI 图片生成</div>
+      <div class="form-row"><label>提供商</label>
+        <select id="cfg_img_provider">
+          <option value="openai">OpenAI DALL-E</option><option value="azure">Azure OpenAI</option>
+          <option value="gemini">Gemini Imagen</option><option value="stability">Stability SD</option>
+          <option value="cloudflare">Cloudflare</option><option value="replicate">Replicate FLUX</option>
+          <option value="ideogram">Ideogram</option><option value="together">Together</option>
+          <option value="volcengine">字节豆包 Seedream</option><option value="dashscope">阿里通义万相</option>
+          <option value="zhipu">智谱 CogView</option><option value="minimax">MiniMax 海螺</option>
+          <option value="siliconflow">硅基流动</option><option value="stepfun">阶跃星辰 Step-1X</option>
+          <option value="custom">自定义端点</option>
+        </select></div>
+      <div class="form-row"><label>API Key（留空复用主 Key）</label><input type="password" id="cfg_img_key"></div>
+      <div class="form-row"><label>Base URL（custom 模式需填）</label><input type="text" id="cfg_img_url"></div>
+      <div class="form-row"><label>模型（留空用默认）</label><input type="text" id="cfg_img_model"></div>
+      <div class="form-row"><label>尺寸</label><input type="text" id="cfg_img_size"></div>
+      <div class="section-title">🎬 AI 视频 (TTS 配音)</div>
+      <div class="form-row"><label>TTS 提供商</label>
+        <select id="cfg_tts_provider"><option value="edge_tts">Edge TTS（免费）</option><option value="openai">OpenAI TTS</option>
+          <option value="volcengine">字节豆包 TTS</option><option value="minimax">MiniMax TTS</option><option value="custom">自定义端点</option></select></div>
+      <div class="form-row"><label>API Key</label><input type="password" id="cfg_tts_key"></div>
+      <div class="form-row"><label>Base URL</label><input type="text" id="cfg_tts_url"></div>
+      <div class="form-row"><label>模型</label><input type="text" id="cfg_tts_model"></div>
+      <div class="form-row"><label>音色</label><input type="text" id="cfg_tts_voice"></div>
+      <div style="margin-top:14px"><button class="btn-primary" id="cfgApiSave">💾 保存 API 设置</button><div class="msg-bar" id="cfgApiMsg"></div></div>
+    </div>
+
+    <!-- ② 聊天软件对接（QQ / 微信机器人） -->
+    <div class="d-tabpage hidden" id="tab-qq">
+      <div class="section-title">📡 机器人连接状态 <button class="mini-btn" style="margin-left:auto" onclick="loadChatbotsStatus()">🔄 刷新</button></div>
+      <div class="cs-grid">
+        <div class="cs-card">
+          <div class="cs-name">🤖 QQ 机器人</div>
+          <div><span class="cs-state off" id="csQq">检测中…</span></div>
+          <div class="cs-sub" id="csQqSub"></div>
+        </div>
+        <div class="cs-card">
+          <div class="cs-name">💬 微信机器人</div>
+          <div><span class="cs-state off" id="csWechat">检测中…</span></div>
+          <div class="cs-sub" id="csWechatSub"></div>
+        </div>
+      </div>
+      <div class="section-title">⚙️ 机器人配置</div>
+      <div class="cb-nav">
+        <button class="cb-btn active" onclick="switchChatbot('qq')">🤖 QQ 机器人</button>
+        <button class="cb-btn" onclick="switchChatbot('wechat')">💬 微信机器人</button>
+      </div>
+
+      <!-- 二级：QQ 机器人设置 -->
+      <div id="cbPanel-qq">
+        <div class="section-title">基础配置</div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_qq_enabled"> 启用 QQ 机器人</label></div>
+        <div class="form-row"><label>WebSocket</label><input type="text" id="cfg_qq_ws" placeholder="ws://127.0.0.1:6099"></div>
+        <div class="form-row"><label>机器人 QQ</label><input type="text" id="cfg_qq_uin"></div>
+        <div class="form-row"><label>白名单（逗号分隔）</label><input type="text" id="cfg_qq_whitelist"></div>
+        <div class="form-row"><label>主人 QQ 号（逗号分隔，留空=无主人）</label><input type="text" id="cfg_qq_owner" placeholder="例如 123456789"></div>
+        <div class="form-row"><label>群聊触发词（除 @ 外，逗号分隔）</label><input type="text" id="cfg_qq_triggers" placeholder="@TGAI,@机器人,@小助手"></div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_qq_workflow"> 在 QQ 显示工作流（工具调用进度）</label></div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_qq_workflow_full"> QQ 完整工作流（含思考/工具结果，可能含隐私）</label></div>
+        <div class="form-row"><label>HTTP 地址</label><input type="text" id="cfg_napcat_http"></div>
+        <div class="form-row"><label>Token</label><input type="password" id="cfg_napcat_token"></div>
+        <div class="section-title">群聊陪伴模式</div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_gc_enabled"> 启用群聊陪伴（自动回复）</label></div>
+        <div class="form-row"><label>目标群号</label><input type="text" id="cfg_gc_group"></div>
+        <div class="form-row"><label>回复概率 (1-100)</label><input type="number" id="cfg_gc_prob" min="1" max="100"></div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_gc_voice"> 使用语音回复（需 edge-tts）</label></div>
+        <div style="margin-top:14px"><button class="btn-primary" id="cfgQqSave">💾 保存 QQ 设置</button>
+          <button class="btn-plain" id="cfgQqStart" style="margin-left:8px">▶ 启动机器人</button>
+          <button class="btn-plain" id="cfgQqStop" style="margin-left:8px">⏹ 停止机器人</button>
+          <div class="msg-bar" id="cfgQqMsg"></div></div>
+      </div>
+
+      <!-- 二级：微信机器人设置 -->
+      <div id="cbPanel-wechat" class="hidden">
+        <div class="section-title">微信接入方式</div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_wx_enabled"> 启用微信机器人</label></div>
+        <div class="form-row"><label>接入方式</label>
+          <select id="cfg_wx_backend">
+            <option value="wechatauto">微信客户端轮询（wechatauto，推荐/参考 WX机器人）</option>
+            <option value="onebot">OneBot 服务端（miloto）</option>
+          </select></div>
+        <div class="form-row"><label>OneBot 端口（仅 OneBot 模式）</label><input type="number" id="cfg_wx_port" value="19777" min="1" max="65535"></div>
+        <div class="form-row"><label>白名单（用户 wxid，逗号分隔，留空=全部）</label><input type="text" id="cfg_wx_whitelist"></div>
+        <div class="form-row"><label>监听范围</label>
+          <select id="cfg_wx_watch">
+            <option value="all">全部群聊 + 私聊</option>
+            <option value="groups">只监听群聊</option>
+          </select></div>
+        <div class="form-row"><label>群聊触发词（逗号分隔）</label><input type="text" id="cfg_wx_triggers" placeholder="@TGAI,@机器人,@小助手"></div>
+        <div class="form-row"><label>主人微信 wxid（逗号分隔，留空=无主人）</label><input type="text" id="cfg_wx_owner" placeholder="例如 wxid_xxxxxxxx"></div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_wx_workflow"> 在微信显示工作流（工具调用进度）</label></div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_wx_workflow_full"> 微信完整工作流（含思考/工具结果，可能含隐私）</label></div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_wx_private"> 私聊每条消息都回复</label></div>
+        <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_wx_group_at"> 群聊仅 @ 机器人时回复</label></div>
+        <div style="font-size:11.5px;color:var(--muted);line-height:1.7">
+          wechatauto 模式：只读微信本地数据库，轮询群聊/私聊，通过微信窗口发送；参考已验证的 WX机器人.bat。
+          <br>⚠️ 使用前请先打开微信主窗口并保持登录（托盘/隐藏窗口无法被 UIA 定位）。
+          <br>OneBot 模式：微信 → miloto → 本服务端 → TG HELPER AI → 回复微信。</div>
+        <div style="margin-top:14px"><button class="btn-primary" id="cfgWxSave">💾 保存微信设置</button>
+          <button class="btn-plain" id="cfgWxStart" style="margin-left:8px">▶ 启动机器人</button>
+          <button class="btn-plain" id="cfgWxStop" style="margin-left:8px">⏹ 停止机器人</button>
+          <div class="msg-bar" id="cfgWxMsg"></div></div>
+      </div>
+    </div>
+
+    <!-- ③ 安全设置 -->
+    <div class="d-tabpage hidden" id="tab-security">
+      <div class="section-title">访问控制</div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_whitelist_enabled"> 启用 QQ 白名单</label></div>
+      <div class="section-title">危险操作确认</div>
+      <div id="secGrid" style="display:grid;grid-template-columns:1fr 1fr;gap:6px"></div>
+      <div class="section-title">浏览器</div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_browser_safe"> 浏览器自动化安全模式</label></div>
+      <div style="margin-top:14px"><button class="btn-primary" id="cfgSecSave">💾 保存安全设置</button><div class="msg-bar" id="cfgSecMsg"></div></div>
+    </div>
+
+    <!-- ④ 技能管理 -->
+    <div class="d-tabpage hidden" id="tab-skills">
+      <div class="section-title">技能目录</div>
+      <div class="form-row" style="display:flex;gap:6px"><input type="text" id="cfg_skills_dirs" placeholder="./skills" style="flex:1"><button class="mini-btn" onclick="saveSkillsDirs()">💾 保存目录</button></div>
+      <div class="msg-bar" id="skillDirsMsg"></div>
+      <div class="section-title">AI 生成技能</div>
+      <div class="form-row"><input type="text" id="skillGenPrompt" placeholder="描述你想要的技能，如：帮我写一个系统健康检查技能"></div>
+      <button class="btn-plain" onclick="genSkill()">🤖 生成技能</button>
+      <div class="msg-bar" id="skillGenMsg"></div>
+      <div class="section-title">技能列表 <button class="mini-btn" style="margin-left:auto" onclick="openSkillsFolder()">📂 打开目录</button><button class="mini-btn" onclick="loadSkills()">🔄</button></div>
+      <div class="item-list" id="skillsList"><div class="item-card" style="text-align:center;color:var(--muted)">加载中…</div></div>
+    </div>
+
+    <!-- ⑤ 插件管理 -->
+    <div class="d-tabpage hidden" id="tab-plugins">
+      <div class="section-title">AI 生成插件</div>
+      <div class="form-row"><input type="text" id="pluginGenDesc" placeholder="描述你想要的插件，如：一个定时提醒插件"></div>
+      <button class="btn-plain" onclick="genPlugin()">🤖 生成插件</button>
+      <div class="msg-bar" id="pluginGenMsg"></div>
+      <div class="section-title">AI 翻译插件</div>
+      <div class="form-row"><label>源插件路径</label><input type="text" id="pluginTrPath" placeholder="C:\\path\\to\\plugin"></div>
+      <div class="form-row"><label>源类型</label>
+        <select id="pluginTrType"><option value="openclaw">OpenClaw 插件</option><option value="xiaoli">小狸插件</option></select></div>
+      <button class="btn-plain" onclick="translatePlugin()">🌐 AI 翻译</button>
+      <div class="msg-bar" id="pluginTrMsg"></div>
+      <div class="section-title">插件列表 <button class="mini-btn" style="margin-left:auto" onclick="openPluginsFolder()">📂 打开目录</button><button class="mini-btn" onclick="reloadAllPlugins()">🔄 全部重载</button><button class="mini-btn" onclick="loadPlugins()">🔄</button></div>
+      <div class="item-list" id="pluginsList"><div class="item-card" style="text-align:center;color:var(--muted)">加载中…</div></div>
+    </div>
+
+    <!-- ⑥ 定时任务 -->
+    <div class="d-tabpage hidden" id="tab-tasks">
+      <div class="section-title">定时任务 <button class="mini-btn" style="margin-left:auto" onclick="loadTasks()">🔄</button></div>
+      <div class="item-list" id="tasksList"><div class="item-card" style="text-align:center;color:var(--muted)">加载中…</div></div>
+      <div class="section-title">新增任务</div>
+      <div class="form-row"><label>任务内容</label><input type="text" id="tk_msg" placeholder="例如：提醒我喝水"></div>
+      <div class="form-row"><label>类型</label>
+        <select id="tk_type"><option value="interval">间隔执行</option><option value="cron">Cron 表达式</option><option value="date">一次性</option></select></div>
+      <div class="form-row"><label id="tk_arg_label">间隔（秒）</label><input type="text" id="tk_arg" placeholder="3600"></div>
+      <button class="btn-plain" onclick="addTask()">＋ 添加任务</button>
+      <div class="msg-bar" id="tkMsg"></div>
+    </div>
+
+    <!-- ⑦ AI 人格 -->
+    <div class="d-tabpage hidden" id="tab-persona">
+      <div class="section-title">人格列表 <button class="mini-btn" style="margin-left:auto" onclick="loadPersonaTab()">🔄</button></div>
+      <div class="persona-grid" id="personaList"><div class="item-card" style="text-align:center;color:var(--muted)">加载中…</div></div>
+      <div class="section-title">人格提示词</div>
+      <textarea id="personaPrompt" rows="10" style="width:100%;background:var(--card);border:1px solid var(--border);
+        color:var(--text);border-radius:9px;padding:10px;font-size:13px;font-family:inherit;line-height:1.7;outline:none"></textarea>
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <button class="btn-plain" onclick="applyPersona()" style="flex:1">✓ 应用人格</button>
+        <button class="btn-plain" onclick="openPersonaFolder()" style="flex:1">📂 打开文件夹</button>
+      </div>
+      <div class="msg-bar" id="personaMsg2"></div>
+    </div>
+
+    <!-- ⑧ 通用设置 -->
+    <div class="d-tabpage hidden" id="tab-general">
+      <div class="section-title">对话称呼</div>
+      <div class="form-row"><label>AI 对你的称呼</label><input type="text" id="cfg_owner_address" placeholder="例如 JXW、老板、主人（留空=不强制）"></div>
+      <div style="font-size:11.5px;color:var(--muted);margin:-2px 0 8px">只影响主人/本机对话；访客仍按访客规则，不会使用这个称呼。</div>
+      <div class="section-title">热闹模式</div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_fun_combined"> 多个人格合并为一条消息发送（推荐）</label></div>
+      <div style="font-size:11.5px;color:var(--muted);margin:-2px 0 8px">关闭后是旧行为：每个人格各发一条，容易连续刷屏。</div>
+      <div class="section-title">调试与显示</div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_debug_mode"> 调试模式（显示工具调用详情）</label></div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_show_ai_thinking"> 显示 AI 思考内容</label></div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_auto_backup"> 自动备份并清空短期记忆</label></div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_browser_headful"> 浏览器有头模式（显示窗口）</label></div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_inspector_enabled"> 启用主动巡检</label></div>
+      <div class="form-row"><label>巡检间隔（秒）</label><input type="number" id="cfg_inspector_interval" min="60" step="60"></div>
+      <div class="form-row"><label>启动后首次巡检延迟（秒，默认 600）</label><input type="number" id="cfg_inspector_delay" min="0" step="60"></div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="cfg_inspector_qq"> 允许巡检结果自动发到 QQ/微信</label></div>
+      <div style="font-size:11.5px;color:var(--muted);margin:-2px 0 8px">关闭时巡检只分析并记录，不会自动往群里发报告；开启后才允许 send_to / send_wechat_message。</div>
+      <div class="section-title">记忆管理 <span id="memPersonaTag" style="font-size:11px;color:var(--muted)"></span></div>
+      <div id="memInfoBox" style="font-size:11.5px;color:var(--muted);background:var(--card);border:1px solid var(--border);
+        border-radius:8px;padding:8px 10px;margin-bottom:8px;line-height:1.7;word-break:break-all"></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="mini-btn" onclick="openMemFile('short_term')">打开短期记忆</button>
+        <button class="mini-btn" onclick="openMemFile('long_term')">打开长期记忆</button>
+        <button class="mini-btn danger" id="clearShortBtn" onclick="clearShortMem()">清空短期记忆</button>
+      </div>
+      <div class="section-title">系统优化</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="mini-btn" onclick="runTool('optimize_memory','内存优化')">🧹 内存优化</button>
+        <button class="mini-btn" onclick="runTool('optimize_vram','显存优化')">🎮 显存优化</button>
+        <button class="mini-btn" onclick="runTool('full_memory_optimize','完整优化')">⚡ 完整优化</button>
+        <button class="mini-btn" onclick="runTool('list_processes','进程列表')">📋 查看进程</button>
+      </div>
+      <div class="section-title">AI 配置管理</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="mini-btn" onclick="exportConfig()">📤 导出配置</button>
+        <button class="mini-btn" onclick="importConfig()">📥 导入配置</button>
+        <button class="mini-btn danger" id="resetCfgBtn" onclick="resetConfig()">🗑️ 重置配置</button>
+      </div>
+      <div class="msg-bar" id="genMsg"></div>
+    </div>
+
+    <!-- ⑨ 本地模型 -->
+    <div class="d-tabpage hidden" id="tab-models">
+      <div class="form-row"><label>当前使用模型</label><input type="text" id="cfg_local_model2" placeholder="未设置" readonly style="background:var(--panel)"></div>
+      <div class="section-title">已登记模型 <button class="mini-btn" style="margin-left:auto" onclick="loadModels()">🔄</button></div>
+      <div class="item-list" id="modelsList"><div class="item-card" style="text-align:center;color:var(--muted)">加载中…</div></div>
+      <div class="section-title">登记新模型 <button class="mini-btn" style="margin-left:auto" onclick="deployRecommended()">🚀 部署推荐模型</button></div>
+      <div class="form-row"><label>模型名称</label><input type="text" id="md_name" placeholder="qwen2.5:7b"></div>
+      <div class="form-row"><label>模型路径</label><input type="text" id="md_path" placeholder="C:\\models\\xxx.TG"></div>
+      <button class="btn-plain" onclick="addModel()">＋ 登记模型</button>
+      <div class="msg-bar" id="mdMsg"></div>
+      <div class="section-title">Ollama 已安装 <button class="mini-btn" style="margin-left:auto" onclick="loadOllama()">🔄</button></div>
+      <div class="item-list" id="ollamaList"><div class="item-card" style="text-align:center;color:var(--muted)">未查询</div></div>
+    </div>
+
+    <!-- ⑩ 模型选择 -->
+    <div class="d-tabpage hidden" id="tab-model_selector">
+      <div class="section-title">主模型（用于对话）</div>
+      <div class="form-row"><label class="chk"><input type="radio" name="main_type" value="cloud"> 云端</label></div>
+      <div class="form-row"><label class="chk"><input type="radio" name="main_type" value="local"> 本地</label></div>
+      <div style="font-size:11.5px;color:var(--muted);margin:8px 0">副模型/多模态备用模型请在「API」页配置。</div>
+      <div style="margin-top:14px"><button class="btn-primary" onclick="saveModelSelector()">💾 保存模型选择</button><div class="msg-bar" id="msMsg"></div></div>
+    </div>
+
+    <!-- ⑪ 多 Agent -->
+    <div class="d-tabpage hidden" id="tab-multiagent">
+      <div class="section-title">多 Agent 协作</div>
+      <div class="form-row"><label class="chk"><input type="checkbox" id="ma_enabled"> 启用多 Agent 模式（保存后下一轮对话生效）</label></div>
+      <div class="form-row"><label>规划员人格</label><input type="text" id="ma_planner"></div>
+      <div class="form-row"><label>执行员人格</label><input type="text" id="ma_worker"></div>
+      <div class="form-row"><label>审查员人格</label><input type="text" id="ma_reviewer"></div>
+      <div style="font-size:11.5px;color:var(--danger);margin:4px 0 8px">※ 三个 Agent 人格不能相同，否则记忆可能错乱。</div>
+      <button class="btn-primary" onclick="saveMultiAgent()">💾 保存设置</button>
+      <div class="msg-bar" id="maMsg"></div>
+    </div>
+
+    <!-- ⑫ AI 硬件 -->
+    <div class="d-tabpage hidden" id="tab-hardware">
+      <div class="section-title">AI 硬件状态 <button class="mini-btn" style="margin-left:auto" onclick="loadHardware()">🔄</button></div>
+      <div id="hwInfo"><div class="item-card" style="text-align:center;color:var(--muted)">加载中…</div></div>
+      <div class="section-title">🧩 TGOS 开发者框架 <button class="mini-btn" style="margin-left:auto" onclick="loadTgosSdk()">🔄</button></div>
+      <div id="tgosSdkInfo"><div class="item-card" style="text-align:center;color:var(--muted)">加载中…</div></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+        <button class="mini-btn" onclick="openTgosSdk()">📂 打开 tgos-sdk 目录</button>
+        <button class="mini-btn" onclick="openTgosSdkDoc('README.md')">📖 框架说明</button>
+        <button class="mini-btn" onclick="openTgosSdkDoc('docs/PORTING.md')">🔧 适配指南</button>
+        <button class="mini-btn" onclick="openTgosSdkDoc('docs/BUILD.md')">🏗️ 构建说明</button>
+      </div>
+      <div class="msg-bar" id="tgosSdkMsg"></div>
+      <div class="section-title">🤖 机器人控制</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <input type="text" id="hwRobotIp" placeholder="IP（192.168.4.1）" style="flex:1;min-width:130px">
+        <input type="number" id="hwRobotPort" placeholder="端口 81" style="width:100px">
+        <button class="mini-btn" onclick="hwConnect('robot')">连接</button>
+        <button class="mini-btn danger" onclick="hwDisconnect('robot')">断开</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+        <input type="text" id="hwRobotText" placeholder="发给机器人的文字" style="flex:1;min-width:160px">
+        <button class="mini-btn" onclick="hwSend('robot')">发送文字</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+        <input type="text" id="hwAction" placeholder="动作名，如 wave / dance" style="flex:1;min-width:160px">
+        <button class="mini-btn" onclick="hwActionSend()">执行动作</button>
+      </div>
+      <div class="section-title">🕶️ 智能眼镜</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <input type="text" id="hwGlassesIp" placeholder="IP（可选）" style="flex:1;min-width:130px">
+        <button class="mini-btn" onclick="hwConnect('glasses')">连接</button>
+        <button class="mini-btn danger" onclick="hwDisconnect('glasses')">断开</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+        <input type="text" id="hwGlassesText" placeholder="推送到眼镜的文字" style="flex:1;min-width:160px">
+        <button class="mini-btn" onclick="hwSend('glasses')">推送</button>
+      </div>
+      <div class="msg-bar" id="hwMsg"></div>
+    </div>
+
+    <!-- ⑬ 手机桥接 -->
+    <div class="d-tabpage hidden" id="tab-bridge">
+      <div class="section-title">连接状态</div>
+      <div id="linkBanner" style="display:flex;gap:10px;align-items:center;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.04);margin-bottom:8px">
+        <span id="linkDot" style="width:10px;height:10px;border-radius:50%;background:#888;display:inline-block"></span>
+        <b id="linkSummary" style="font-size:15px">正在检测…</b>
+        <span id="linkDetail" style="color:var(--sub);font-size:12px"></span>
+      </div>
+      <div id="linkDevices" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px"></div>
+      <div style="display:flex;gap:6px">
+        <button class="btn-plain" onclick="bridgeOneClick()" style="flex:2">⚡ 一键连接</button>
+        <button class="btn-plain" onclick="bridgeStop()" style="flex:1">■ 停止服务</button>
+      </div>
+      <div class="form-row"><label id="bridgeStateLabel" style="font-size:12px;color:var(--sub)">状态：未检测</label></div>
+      <div class="section-title">配对令牌 (TG_API_KEY)</div>
+      <div class="form-row"><input type="text" id="bridge_key"></div>
+      <div style="display:flex;gap:6px">
+        <button class="btn-plain" onclick="saveBridgeKey()" style="flex:1">💾 保存令牌</button>
+        <button class="btn-plain" onclick="genBridgeKey()" style="flex:1">🎲 生成随机令牌</button>
+      </div>
+      <div class="section-title">配对验证码</div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <b id="bridgeCode" style="flex:1;font-size:18px;letter-spacing:3px;color:var(--success)">（未生成）</b>
+        <button class="btn-plain" onclick="genBridgeCode()">🎲 生成</button>
+      </div>
+      <div class="section-title">已连接设备</div>
+      <div class="form-row"><label id="bridgeDevCount">已连接设备数：0</label></div>
+      <div class="item-card" id="bridgeDevList" style="font-size:12px;color:var(--sub);word-break:break-all">无</div>
+      <div class="section-title">购物助手</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="mini-btn" onclick="shopLogin('jd')">京东登录</button>
+        <button class="mini-btn" onclick="shopLogin('taobao')">淘宝登录</button>
+        <button class="mini-btn" onclick="shopLogin('pdd')">拼多多登录</button>
+        <button class="mini-btn" onclick="shopStatus()">🔄 刷新状态</button>
+      </div>
+      <div class="msg-bar" id="bridgeMsg"></div>
+      <div style="font-size:11.5px;color:var(--muted);line-height:1.7;margin-top:8px">
+        使用步骤：① 生成令牌并保存 ② 开启桥接服务 ③ 手机扫码或输码。同网段、放行 5001 端口。</div>
+    </div>
+  </div>
+</div>
+
+<!-- 主题弹窗 -->
+<div class="overlay" id="ovTheme">
+  <div class="modal">
+    <h2>🎨 选择主题 <button class="close" id="themeClose">✕</button></h2>
+    <div class="theme-grid" id="themeGrid"></div>
+    <div class="msg-bar" id="themeMsg"></div>
+  </div>
+</div>
+
+<!-- 人格弹窗 -->
+<div class="overlay" id="ovPersona">
+  <div class="modal">
+    <h2>🎭 切换人格 <button class="close" id="personaClose">✕</button></h2>
+    <div class="persona-grid" id="personaGrid"></div>
+    <div class="msg-bar" id="personaMsg"></div>
+  </div>
+</div>
+
+<script src="app.js?v=202612102102"></script>
+
+<!-- ═══════════ 首启引导覆盖层 ═══════════ -->
+<div id="setupOverlay" class="setup-overlay hidden">
+  <div class="setup-box">
+    <div class="setup-head">
+      <div class="setup-logo">TG</div>
+      <div class="setup-title">TG HELPER 首次配置</div>
+      <div class="setup-steps" id="setupSteps"></div>
+    </div>
+    <div class="setup-body" id="setupBody"></div>
+    <div class="setup-nav" id="setupNav"></div>
+  </div>
+</div>
+</body>
+</html>

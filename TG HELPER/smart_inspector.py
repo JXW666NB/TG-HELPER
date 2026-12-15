@@ -25,8 +25,12 @@ class SmartInspector:
         self._running = False
         self._thread = None
         self._interval_seconds = 3600  # 默认1小时
+        self._startup_delay_seconds = 600  # 启动后先等 10 分钟，避免每次启动都巡检/发群
         self._last_inspection_time = None
         self._ai_callback: Optional[Callable] = None
+
+    def set_startup_delay(self, seconds: int):
+        self._startup_delay_seconds = max(0, int(seconds or 0))
 
     def set_ai_callback(self, callback):
         """设置 AI 调用回调，callback(prompt, reply_callback)"""
@@ -62,6 +66,11 @@ class SmartInspector:
         threading.Thread(target=delayed, daemon=True).start()
 
     def _inspector_loop(self):
+        # 启动后先等待延迟，避免每次打开程序就立刻巡检并往群里发报告
+        for _ in range(self._startup_delay_seconds):
+            if not self._running:
+                return
+            time.sleep(1)
         while self._running:
             self._do_inspection("scheduled")
             for _ in range(self._interval_seconds):
@@ -88,7 +97,21 @@ class SmartInspector:
         logs_text = json.dumps(logs, indent=2, ensure_ascii=False)
         tasks = self._get_current_tasks()
         triggers = iot_manager.get_triggers()
+        try:
+            from config import config as _cfg
+            allow_qq = bool(getattr(_cfg, "inspector_allow_qq", False))
+        except Exception:
+            allow_qq = False
+        qq_rule = (
+            "【本次允许推送】你可以在有重要发现时调用 send_to/send_wechat_message 发送一次；"
+            "没有明确目标就不要发，绝不能连续发送。"
+            if allow_qq else
+            "【硬性限制】本次巡检禁止调用 send_to、send_wechat_message、send_wechat_file，"
+            "禁止向 QQ/微信发送任何消息；只在分析结果里写结论，不要外发。"
+        )
         prompt = f"""【主动智能巡检 - 你主动发起的日常检查】
+
+{qq_rule}
 
 这是你主动对自己管辖的物联网设备进行的一次日常巡检，并非用户直接指令。请你以自己的人格和口吻，分析以下数据，并自主决定是否需要采取行动。
 
@@ -134,7 +157,7 @@ class SmartInspector:
 
 1. **query_devices()**：查询所有设备，返回格式化的列表（包含设备名称、类型、可用预设指令等）。建议在控制设备前先调用，确认设备存在。
 
-2. **send_to(target_type, target_id, content)**：向用户QQ发送消息。target_type = "private"（私聊）或 "group"（群聊），target_id 为QQ号或群号，content 为消息内容。**如果你不知道用户的QQ号，则跳过此操作**，但可在下次巡检时提醒用户告诉你。
+2. **send_to(target_type, target_id, content)**：向用户QQ发送消息。target_type = "private"（私聊）或 "group"（群聊），target_id 为QQ号或群号，content 为消息内容。**是否可用以顶部硬性限制为准；不知道目标时跳过，不要猜。**
 
 3. **add_scheduled_task(message, trigger_type, trigger_args)**：添加定时任务。
    - message：到时发送给你的消息（例如“该关灯了”）。
@@ -160,8 +183,8 @@ class SmartInspector:
 2. **发现异常**：例如灯开了但后续没有关，或者传感器触发但设备未响应。
 3. **决策行动**：
    - 如果发现可自动化的规律，优先考虑**直接创建触发器或定时任务**，无需询问用户。
-   - 如果规律不确定或需要用户确认，可以通过 QQ 询问（仅当你知道QQ号）。
-   - 如果发现异常（如灯长时间未关），应主动调用 `control_bool_device` 关闭，并在 QQ 中说明（可选）。
+   - 如果规律不确定或需要用户确认，只有在允许推送时才可以通过 QQ/微信询问。
+   - 如果发现异常（如灯长时间未关），应主动调用 `control_bool_device` 关闭；只有在允许推送时才在 QQ/微信说明。
 4. **注意事项**：
    - 不要频繁发送 QQ 消息，仅在有重要发现或异常时发送。
    - 发送消息时语气亲切，像日常聊天一样。
@@ -169,9 +192,9 @@ class SmartInspector:
 
 请输出你的分析结论和行动计划。如果需要创建任务，直接调用工具。如果只是想说点什么，像日常对话一样即可。
 
-记住：你在主动关心用户的家居状态。以亲切的态度通过QQ与用户交流汇报，就像日常唠嗑一样，说的话尽量少一点，而且尽量在3步内结束任务，否则会烧TOKEN，你只需检查汇报即可，不需要检查完了这里检查那里，简单检查日志记录即可
+记住：你在主动关心用户的家居状态。如果本次允许推送，以亲切的态度通过 QQ/微信汇报，话尽量少，3步内结束；如果顶部是硬性限制，只输出分析结论，绝对不要调用任何发送工具。你只需简单检查日志记录即可，不需要检查完了这里检查那里，避免烧 TOKEN。
 请按正常 agent 工作流处理（输出 JSON 包含 action 和 action_input 等）。
-但是为了防止打扰到用户，你只能发送一次消息，请让本次回复的finish输出为true
+如果允许推送，最多发送一次消息；永远不要向未明确指定的群/人外发。请让本次回复的finish输出为true
 """
         if self._ai_callback:
             self._ai_callback(prompt, None)

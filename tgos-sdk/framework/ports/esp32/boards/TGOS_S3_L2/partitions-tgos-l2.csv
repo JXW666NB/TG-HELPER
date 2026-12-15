@@ -1,0 +1,9 @@
+# TGOS L2 partition table - 16 MiB flash (N16R8)
+# Name,   Type, SubType, Offset,     Size,      Flags
+nvs,      data, nvs,     0x9000,     0x6000,
+otadata,  data, ota,     0xf000,     0x2000,
+phy_init, data, phy,     0x11000,    0x1000,
+ota_0,    app,  ota_0,   0x20000,    0x500000,
+ota_1,    app,  ota_1,   0x520000,   0x500000,
+vfs,      data, fat,     0xa20000,   0x1e0000,
+model,    data, spiffs,  0xc00000,   0x300000,

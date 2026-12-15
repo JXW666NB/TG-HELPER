@@ -11,6 +11,11 @@
 - send_music_as_voice(target_type, target_id, music_url): 从网络下载音乐并以语音形式发送到QQ（直接使用URL）。
 【QQ消息发送】
 - send_to(target_type, target_id, content): 向指定QQ号或群号发送消息（支持文本、图片、文件、语音、表情）。content 支持特殊标记：[IMAGE:path]、[FILE:path]、[VOICE:path]、[FACE:id]。示例：send_to("group", "123456", "大家好！[IMAGE:C:/pic.jpg][FACE:14]")
+【QQ聊天列表 / 聊天记录 / QQ空间】
+- list_qq_chats(kind="all", limit=200)：列出 QQ 群/好友；kind=all/groups/friends。
+- read_qq_chat_history(target_type, target_id, count=50)：读取 QQ 群或私聊最近记录；target_type=group/private，target_id 支持群号/QQ号/群名/昵称，count 1-300。
+- post_qq_zone(content, images=None, ugc_right=1, target_uins=None)：发 QQ 空间说说；ugc_right=1所有人/4好友/16部分好友/64仅自己/128部分不可见。依赖 NapCat 的 send_qzone_msg 扩展，旧版 NapCat 会返回明确不支持。
+以上仅主人可用；列表/记录为只读。
 【注意事项】
 - 发送文件需配置 NapCat HTTP 地址和 Access Token。
 - recall_message 使用 "last" 时，会撤回自己发送的最新一条消息。

@@ -1,0 +1,124 @@
+﻿# TGOS_P4 board defaults
+#
+# ESP32-P4 rev3.x silicon: pin the revision so the board never falls back to
+# pre-rev3 (IDF 5.5.6 defaults to min v3.1 / max v3.99, this makes it explicit).
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+CONFIG_ESP32P4_REV_MIN_301=y
+
+# ---------------------------------------------------------------------------
+# Flash: the board carries 32 MiB, so use all of it.
+# Custom table: two 8 MiB OTA slots + a ~15.9 MiB filesystem ("vfs").
+# ---------------------------------------------------------------------------
+CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="32MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/TGOS_P4/partitions-tgos.csv"
+
+# Verbose logging while bringing the board up
+CONFIG_BOOTLOADER_LOG_LEVEL_INFO=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# FreeRTOS tick: ESP-Hosted recommends 1000 Hz to avoid bus-level jitter
+CONFIG_FREERTOS_HZ=1000
+
+# The portal exposes /, /scan, /save, /ctl, /shot.raw, /rec, /rec.bin,
+# /audio, /kws, /play, /net and /mem - more than the default eight slots, and the
+# handlers past the limit silently failed to register.
+CONFIG_HTTPD_MAX_URI_HANDLERS=20
+
+# ESP-SR: the wake word is a MultiNet command phrase defined in code. The model is
+# read from the 'model' partition and its working buffers are taken from PSRAM, so
+# the neural network work happens in external memory as the platform requires.
+CONFIG_MODEL_IN_FLASH=y
+CONFIG_SR_MN_CN_MULTINET7_QUANT=y
+# CONFIG_SR_MN_EN_MULTINET7_QUANT is not set
+
+# Large static buffers belong in the external 32 MB. The attribute EXT_RAM_BSS_ATTR puts
+# them in the .ext_ram.bss section, which the linker places in PSRAM; internal RAM
+# then only holds what the core needs. This is the switch that makes it possible.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+
+# The camera kit is an OV5647; esp_cam_sensor only compiles a sensor driver when its
+# Kconfig is enabled, and without it esp_video_init() succeeds with no video node at
+# all (which is exactly what the board reported).
+CONFIG_CAMERA_OV5647=y
+# CONFIG_ESP_TASK_WDT_PANIC is not set
+
+# ---------------------------------------------------------------------------
+# Bluetooth (hosted, over the C5 co-processor as VHCI)
+#
+# The NimBLE host allocates its buffers from internal RAM when bluetooth.BLE()
+# is activated, by which time this firmware has only ~34 KB free. The stock
+# buffer counts need more than that and esp_nimble_init() failed with
+# "nimble host init failed" - visible in the log, with bluetooth.BLE().active()
+# raising EIO. These values keep a single connection with a 247-byte MTU and
+# leave the rest of the internal heap alone.
+# ---------------------------------------------------------------------------
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=4
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_SIZE=160
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=4
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_SIZE=160
+CONFIG_BT_NIMBLE_ACL_BUF_COUNT=6
+CONFIG_BT_NIMBLE_ACL_BUF_SIZE=255
+CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT=6
+CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT=12
+CONFIG_BT_NIMBLE_TRANSPORT_EVT_SIZE=255
+CONFIG_BT_NIMBLE_TRANSPORT_EVT_DISCARD_COUNT=4
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+CONFIG_BT_NIMBLE_EXT_ADV=n
+
+# The camera's manual exposure calls into the ISP pipeline controller; that source file is only compiled when this
+# is on. It used to be enabled in the generated sdkconfig only, so a rebuild from the defaults silently lost it and
+# tg_cam.c failed to link (undefined reference to esp_video_isp_pipeline_set_agc_max_exposure).
+CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
+
+# WiFi and lwIP buffers must come from PSRAM on this board. Without this the allocator serves them from internal
+# RAM, and by the time the SD card initialises there is no DMA-capable block left: the card failed to mount
+# ("before sd init: internal 20867 free, largest 7424, dma 3211") and every filesystem route answered 500.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
+# ---------------------------------------------------------------------------
+# Settings this firmware depends on that used to live only in the generated
+# sdkconfig of the build directory. When that file was regenerated from these
+# defaults, everything below silently disappeared and the board lost ~40 KB of
+# internal RAM: mbedTLS moved its buffers back into internal memory, WiFi
+# switched to static TX buffers, and the SD card could no longer allocate a
+# DMA-capable block (card init: ESP_ERR_NO_MEM, filesystem unreachable).
+# They belong here so a clean build produces the working firmware.
+# ---------------------------------------------------------------------------
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+CONFIG_ESP_TLS_INSECURE=y
+CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y
+CONFIG_LWIP_SO_LINGER=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=4
+CONFIG_WIFI_RMT_DYNAMIC_TX_BUFFER=y
+CONFIG_WIFI_RMT_TX_BUFFER_TYPE=1
+CONFIG_WIFI_RMT_RX_BA_WIN=6
+CONFIG_ESP_WIFI_TX_BUFFER_TYPE=1
+CONFIG_ESP_WIFI_RX_BA_WIN=6
+CONFIG_ESP_VIDEO_ENABLE_H264_VIDEO_DEVICE=y
+CONFIG_ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE=y
+
+# Internal memory kept aside for DMA-capable allocations.
+#
+# The audio path takes about 67 KB of internal RAM at two seconds (73 KB free -> 5 KB), and the hosted transport
+# then asks for a 1536-byte aligned block when the co-processor link comes up at six seconds and does not get it:
+# "H_SDIO_DRV: failed to allocate buffer for slot 0 in double_buf", which drops the transport to a single receive
+# buffer. Reserving more of the pool up front (49 KB -> 64 KB) keeps the SDIO and display paths supplied.
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+
+# Let the ESP-Hosted transport take its buffers from PSRAM when it can.
+#
+# On this chip GDMA reaches PSRAM through the cache, and the host component offers exactly this switch for boards
+# whose internal RAM is scarce. Without it the transport asks for internal DMA memory at six seconds - while the
+# WiFi driver is initialising and that pool is at its lowest - and gives up:
+# "H_SDIO_DRV: failed to allocate buffer for slot 0 in double_buf", which silently drops the link to a single
+# receive buffer. Internal DMA is still the fallback, so nothing is lost if PSRAM cannot serve the request.
+CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y

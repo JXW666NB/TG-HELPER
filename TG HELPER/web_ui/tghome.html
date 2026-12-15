@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>TG Home · 智能设备管理</title>
+<link rel="stylesheet" href="tghome.css?v=20261109">
+</head>
+<body>
+<div class="sidebar">
+  <div class="side-logo"><div class="lg">🏠</div><div><div class="t">TG Home</div><div class="s">智能设备管理</div></div></div>
+  <button class="nav-btn active" data-page="dashboard">📊 仪表盘</button>
+  <button class="nav-btn" data-page="devices">💡 设备</button>
+  <button class="nav-btn" data-page="sensors">📡 传感器</button>
+  <button class="nav-btn" data-page="triggers">⚡ 触发器</button>
+  <button class="nav-btn" data-page="mqtt">🔌 MQTT</button>
+  <button class="nav-btn" data-page="servers">🚀 服务器</button>
+  <button class="nav-btn" data-page="logs">📋 日志</button>
+  <button class="nav-btn" data-page="inspector">🤖 主动智能</button>
+  <div class="side-foot"><button class="nav-btn" id="backMain">◀ 返回 TG HELPER</button></div>
+</div>
+<div class="main">
+  <div class="topbar">
+    <h1 id="pageTitle">仪表盘</h1>
+    <span class="badge" id="mqttBadge">MQTT 未知</span>
+    <span class="badge" id="tcpBadge">TCP 未知</span>
+    <button class="btn sm" id="refreshBtn">🔄 刷新</button>
+  </div>
+  <div class="content">
+    <div class="page active" id="page-dashboard">
+      <div class="stats">
+        <div class="stat-card"><div class="v" id="stDevices">0</div><div class="l">💡 设备</div></div>
+        <div class="stat-card"><div class="v" id="stSensors">0</div><div class="l">📡 传感器</div></div>
+        <div class="stat-card"><div class="v" id="stTriggers">0</div><div class="l">⚡ 触发器</div></div>
+        <div class="stat-card"><div class="v" id="stLogs">0</div><div class="l">📋 日志</div></div>
+      </div>
+      <div class="card"><h3>💡 设备快捷控制</h3><div class="mi-grid" id="dashDevices"></div></div>
+      <div class="card"><h3>🕐 最近日志</h3><div id="dashLogs"></div></div>
+    </div>
+    <div class="page" id="page-devices">
+      <div class="section-title">💡 设备管理 <button class="mini-btn" style="margin-left:auto" onclick="loadDevices()">🔄 刷新</button></div>
+      <div style="margin-bottom:12px"><button class="btn primary" onclick="devModalOpen()">➕ 添加设备</button></div>
+      <div class="mi-grid" id="devicesGrid"></div>
+      <div class="card" style="margin-top:12px">
+        <h3>🎮 自由指令</h3>
+        <div class="btn-row">
+          <select id="freeDev" style="min-width:140px"></select>
+          <input type="text" id="freeCmd" placeholder="输入任意指令，如：起飞 / 128,64" style="flex:1;min-width:180px">
+          <button class="btn" onclick="devFreeSend()">发送指令</button>
+        </div>
+        <div class="msg-bar" id="freeMsg"></div>
+      </div>
+      <div class="msg-bar" id="devicesMsg"></div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:10px">布尔设备用开/关指令控制；复杂设备用预设指令或自由指令控制。协议支持 UDP / TCP / MQTT。</div>
+    </div>
+    <div class="page" id="page-sensors">
+      <div class="section-title">📡 传感器 <button class="mini-btn" style="margin-left:auto" onclick="loadSensors()">🔄 刷新</button></div>
+      <div style="margin-bottom:12px"><button class="btn primary" onclick="sensorModalOpen()">➕ 添加传感器</button></div>
+      <div class="mi-grid" id="sensorsGrid"></div>
+      <div class="msg-bar" id="sensorsMsg"></div>
+    </div>
+    <div class="page" id="page-triggers">
+      <div class="section-title">⚡ 触发器 <button class="mini-btn" style="margin-left:auto" onclick="loadTriggers()">🔄 刷新</button></div>
+      <div style="margin-bottom:12px"><button class="btn primary" onclick="triggerModalOpen()">➕ 添加触发器</button></div>
+      <div id="triggersList"></div>
+      <div class="msg-bar" id="triggersMsg"></div>
+    </div>
+    <div class="page" id="page-mqtt">
+      <div class="section-title">📥 MQTT 订阅面板 <button class="mini-btn" style="margin-left:auto" onclick="mqttRefreshStatus()">🔄 刷新</button></div>
+      <div class="form-row"><label id="mqttSubState">订阅客户端：未连接</label></div>
+      <div class="btn-row">
+        <input type="text" id="mqttSubHost" placeholder="host (127.0.0.1)" style="flex:1;min-width:120px;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px">
+        <input type="number" id="mqttSubPort" placeholder="port (1883)" style="width:100px;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px">
+      </div>
+      <div class="btn-row" style="margin-top:8px"><button class="btn" onclick="mqttSubConnect()">🔗 连接</button><button class="btn" onclick="mqttSubDisconnect()">⏹ 断开</button></div>
+      <div class="section-title">订阅主题</div>
+      <div class="btn-row">
+        <input type="text" id="mqttTopicInput" placeholder="如 home/+/status" style="flex:1;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px">
+        <button class="btn" onclick="mqttAddTopic()">➕ 订阅</button>
+      </div>
+      <div id="mqttTopics" style="margin-top:10px"></div>
+      <div class="section-title">消息流 <button class="mini-btn" style="margin-left:auto" onclick="mqttClearMsgs()">🗑 清空</button></div>
+      <div id="mqttMessages" style="max-height:280px;overflow-y:auto"></div>
+      <div class="msg-bar" id="mqttMsg"></div>
+    </div>
+    <div class="page" id="page-servers">
+      <div class="section-title">🚀 服务器管理 <button class="mini-btn" style="margin-left:auto" onclick="loadServersPage()">🔄 刷新</button></div>
+      <div class="card">
+        <h3>🔌 内置 MQTT 代理</h3>
+        <div class="form-row"><label id="mqttBrokerState">状态：未检测</label></div>
+        <div class="btn-row">
+          <button class="btn primary" onclick="mqttBrokerStart()">▶ 启动代理</button>
+          <button class="btn danger" onclick="mqttBrokerStop()">■ 停止代理</button>
+          <input type="number" id="mqttBrokerPort" value="1883" style="width:100px;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:7px 10px">
+        </div>
+      </div>
+      <div class="card">
+        <h3>🔗 内置 TCP 服务器</h3>
+        <div class="form-row"><label id="tcpServerState">状态：未检测</label></div>
+        <div class="btn-row">
+          <button class="btn primary" onclick="tcpServerStart()">▶ 启动服务器</button>
+          <button class="btn danger" onclick="tcpServerStop()">■ 停止服务器</button>
+          <input type="number" id="tcpServerPort" value="8888" style="width:100px;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:7px 10px">
+        </div>
+      </div>
+      <div class="msg-bar" id="serversMsg"></div>
+    </div>
+    <div class="page" id="page-logs">
+      <div class="section-title">📋 IoT 日志 <button class="mini-btn" style="margin-left:auto" onclick="loadIotLogs()">🔄 刷新</button>
+        <button class="mini-btn" onclick="iotLogsClear()">🗑 清空</button></div>
+      <div id="iotLogsList" style="max-height:480px;overflow-y:auto"></div>
+      <div class="msg-bar" id="iotLogsMsg"></div>
+    </div>
+    <div class="page" id="page-inspector">
+      <div class="section-title">🤖 主动智能巡检</div>
+      <div class="form-row"><label id="inspectorState">状态：未检测</label></div>
+      <div class="form-row"><label>巡检间隔（秒）</label><input type="number" id="inspectorInterval" min="10" value="3600"></div>
+      <div class="btn-row"><button class="btn primary" onclick="inspectorSave()">💾 保存设置</button><button class="btn" onclick="inspectorStart()">▶ 启动巡检</button><button class="btn" onclick="inspectorStop()">⏹ 停止巡检</button><button class="btn" onclick="inspectorRun()">🔍 立即巡检</button></div>
+      <div class="msg-bar" id="inspectorMsg"></div>
+      <div style="font-size:11.5px;color:var(--muted);line-height:1.7;margin-top:10px">巡检器会定期分析 IoT 日志与设备状态，发现规律或异常时主动通过 AI 采取行动（自动建触发器、控灯等）。巡检会消耗少量 AI token。</div>
+    </div>
+  </div>
+</div>
+<div class="overlay" id="ovDevice">
+  <div class="modal">
+    <h2 id="devModalTitle"><span id="devModalTitleText">➕ 添加设备</span> <button class="close" title="关闭" onclick="$('ovDevice').classList.remove('show')">✕</button></h2>
+    <div class="form-row"><label>设备名称</label><input type="text" id="devName" placeholder="如 客厅灯"></div>
+    <div class="form-row"><label>设备类型</label><select id="devType"><option value="bool">开关（bool）</option><option value="complex">复杂（预设指令）</option></select></div>
+    <div class="form-row"><label>协议</label><select id="devProtocol"><option value="udp">UDP</option><option value="tcp">TCP</option><option value="mqtt">MQTT</option></select></div>
+    <div class="form-row"><label>参数 JSON（按协议）</label><textarea id="devParams" rows="3" placeholder='UDP/TCP: {"ip":"192.168.1.2","port":8080}&#10;MQTT: {"topic":"home/light"}'></textarea></div>
+    <div id="devBoolRow"><div style="display:flex;gap:8px">
+      <div class="form-row" style="flex:1"><label>开指令</label><input type="text" id="devOnMsg" value="ON"></div>
+      <div class="form-row" style="flex:1"><label>关指令</label><input type="text" id="devOffMsg" value="OFF"></div></div></div>
+    <div id="devComplexRow" class="hidden"><div class="form-row"><label>预设指令 JSON（complex）</label><textarea id="devPresets" rows="3" placeholder='[{"name":"开启","msg":"ON"},{"name":"关闭","msg":"OFF"}]'></textarea></div></div>
+    <div class="form-row"><label>备注</label><input type="text" id="devNotes"></div>
+    <div style="margin:10px 0 0"><button class="btn-mini" onclick="tgosOpen()">📡 自动扫描 TGOS 设备</button>
+      <span style="font-size:11px;color:var(--muted);margin-left:6px">台灯 / 网关等 TGOS 设备，自动发现并绑定</span></div>
+    <div style="margin-top:12px"><button class="btn-primary" onclick="devSave()">💾 保存</button></div>
+    <div class="msg-bar" id="devModalMsg"></div>
+  </div>
+</div>
+<div class="overlay" id="ovSensor">
+  <div class="modal">
+    <h2>➕ 添加传感器 <button class="close" onclick="$('ovSensor').classList.remove('show')">✕</button></h2>
+    <div class="form-row"><label>传感器名称</label><input type="text" id="senName" placeholder="如 门口传感器"></div>
+    <div class="form-row"><label>协议</label><select id="senProtocol"><option value="udp">UDP</option><option value="tcp">TCP</option><option value="mqtt">MQTT</option></select></div>
+    <div class="form-row"><label>参数 JSON（按协议）</label><textarea id="senParams" rows="3" placeholder='UDP/TCP: {"ip":"0.0.0.0","port":9000}&#10;MQTT: {"topic":"home/sensor/+"}'></textarea></div>
+    <div style="margin-top:12px"><button class="btn-primary" onclick="sensorSave()">💾 保存</button></div>
+    <div class="msg-bar" id="senModalMsg"></div>
+  </div>
+</div>
+<div class="overlay" id="ovTrigger">
+  <div class="modal">
+    <h2 id="trigModalTitle"><span id="trigModalTitleText">➕ 添加触发器</span> <button class="close" title="关闭" onclick="$('ovTrigger').classList.remove('show')">✕</button></h2>
+    <div class="form-row"><label>触发器名称</label><input type="text" id="trigName" placeholder="如 有人回家"></div>
+    <div class="form-row"><label>关联传感器</label><select id="trigSensor"></select></div>
+    <div class="form-row"><label>匹配词（留空=任意消息触发）</label><input type="text" id="trigMatch" placeholder="如 有人移动"></div>
+    <div class="form-row"><label>任务列表</label><div id="trigTasks"></div><button class="mini-btn" onclick="taskAdd()">➕ 添加任务</button></div>
+    <div style="font-size:11px;color:var(--muted);margin-top:4px">任务类型：通知AI / 控制设备 / QQ通知；传感器消息匹配后按顺序执行。</div>
+    <div style="margin-top:12px"><button class="btn-primary" onclick="triggerSave()">💾 保存</button></div>
+    <div class="msg-bar" id="trigModalMsg"></div>
+  </div>
+</div>
+
+<div class="overlay" id="ovTgos">
+  <div class="modal">
+    <h2>📡 TGOS 设备 <button class="close" onclick="$('ovTgos').classList.remove('show')">✕</button></h2>
+    <div style="display:flex;gap:8px;margin-bottom:10px">
+      <button class="btn-primary" onclick="tgosScan()">🔍 扫描局域网</button>
+      <button class="btn-mini" onclick="tgosList()">已绑定设备</button>
+    </div>
+    <div style="font-size:11px;color:var(--muted);margin-bottom:8px">
+      设备开机后会广播自己；扫描 → 连接 → 确认绑定，之后 TG Home 记住它，每次开机自动对暗号上线。
+    </div>
+    <div id="tgosListBox" style="max-height:340px;overflow:auto"></div>
+    <div class="msg-bar" id="tgosMsg"></div>
+  </div>
+</div>
+<script src="tghome.js?v=20261109"></script>
+</body>
+</html>

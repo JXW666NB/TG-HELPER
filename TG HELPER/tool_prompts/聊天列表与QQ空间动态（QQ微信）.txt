@@ -1,0 +1,28 @@
+# QQ / 微信聊天列表与 QQ 空间动态
+
+仅主人可用。
+
+## 查看聊天列表
+
+```
+list_qq_chats(kind="all", limit=200, with_activity=False)
+list_wechat_chats(kind="all", limit=200, with_activity=False)
+```
+
+- `kind`: `all` / `groups` / `friends`
+- `limit`: 每类最多返回数量，最大 500
+- `with_activity`: 是否附带每个群最新消息时间；检查活跃群时传 `True`
+- 只读，返回名称 + 群号/QQ号/wxid
+
+## 发 QQ 空间说说
+
+```
+post_qq_zone(content, images=None, ugc_right=1, target_uins=None)
+```
+
+- `content`: 说说正文
+- `images`: 本地图片路径列表，支持 http(s)/file/base64
+- `ugc_right`: `1` 所有人，`4` 好友，`16` 部分好友，`64` 仅自己，`128` 部分好友不可见
+- `target_uins`: `ugc_right=16/128` 时需要
+
+依赖 NapCat 的扩展 action `send_qzone_msg`。本机当前 NapCat 4.18.13 返回“不支持的Api send_qzone_msg”，需要升级到支持该扩展的 NapCat 版本；工具会返回明确提示，不会静默失败。

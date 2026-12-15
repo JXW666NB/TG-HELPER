@@ -7,7 +7,7 @@
         "hour": 10,
         "minute": 0
       },
-      "enabled": true,
+      "enabled": false,
       "id": "1779962814408"
     },
     "1779962825311": {
@@ -16,8 +16,17 @@
       "trigger_args": {
         "hours": 2
       },
-      "enabled": true,
+      "enabled": false,
       "id": "1779962825311"
+    },
+    "1793009200013": {
+      "message": "【定时任务·每30分钟群聊】\n⚠️ 必须实际调用工具，不要只回复“我先查看/我会先查看”；未调用工具就结束视为失败。\n第一步立即调用：\n  list_qq_chats(kind=\"groups\", limit=500, with_activity=True)\n  list_wechat_chats(kind=\"groups\", limit=500, with_activity=True)\n这两步会返回所有群以及每个群最新消息时间；不要只挑两个/三个群。\n只对“最新消息在 2 小时内”的群，调用 read_qq_chat_history / read_wechat_chat_history 读最近 20 条。\n只有同时满足以下条件才发一句：最新消息在 2 小时内、最后一条不是你自己发的、你确实感兴趣或能自然接话、不会打扰别人。\n发言要求：一句中文口语，不超过 60 字；不要 Markdown、链接、@、代码、命令、隐私内容；不要总结聊天记录。\n没有合适内容就什么都不做，不要发“本轮无内容”之类的汇报。\n禁止执行危险操作、文件操作、修改配置。\n已知群参考：QQ群 1082708943（TL Studio的TGAI碉堡交流群）；微信群「AI产业咨询粉丝一群（朱雀）」；其他群也要看 activity 结果。",
+      "trigger": "interval",
+      "trigger_args": {
+        "seconds": 1800
+      },
+      "enabled": true,
+      "id": "1793009200013"
     }
   }
 }

@@ -58,6 +58,21 @@ TG HELPER automatically injects these parameters across **all 8 AI call paths** 
 
 No manual code changes are required — everything is configured through the GUI.
 
+##### Tool Call Protocol (function calling)
+
+TG HELPER supports two tool-call protocols. Switch under **Settings → API Settings → Tool Call Protocol**:
+
+| Mode | Behavior | When to use |
+|---|---|---|
+| **auto** (default) | Cloud models use standard OpenAI `tools` / `tool_calls`; if the endpoint explicitly rejects tools (400/404/422/501), the current task automatically falls back to the legacy JSON protocol | Most OpenAI-compatible cloud models |
+| **native** | Always use standard function calling; fail if the endpoint does not support it | Models known to support function calling (DeepSeek V4, Kimi, GPT-4o, ...) |
+| **json** | Always use the legacy `<think>/<final>` JSON text protocol | Local Ollama/GGUF, old gateways, or protocol debugging |
+
+- In native mode the model invokes tools directly (`tool_calls`) instead of writing JSON by hand; `todo_write` is a built-in virtual tool for task checklists.
+- Tool results are returned as `tool` messages; read-only tools may run in parallel, write operations are always sequential.
+- `TG_TOOL_CALL_MODE=auto|native|json` overrides the setting for one session (highest priority).
+- If a gateway silently drops `tools`, switch to `json`.
+
 #### 3. Get Started
 
 Type your request in the chat input at the bottom and press **Enter** to start interacting with TG HELPER powered by DeepSeek V4. Press **Shift+Enter** for line breaks.

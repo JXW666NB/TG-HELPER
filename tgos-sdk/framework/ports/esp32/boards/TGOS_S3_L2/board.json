@@ -1,0 +1,11 @@
+{
+    "deploy": ["../deploy.md"],
+    "docs": "",
+    "features": ["WiFi", "External RAM", "SPI panel", "I2S audio"],
+    "images": [],
+    "mcu": "esp32s3",
+    "product": "TGOS S3 L2 lamp",
+    "thumbnail": "",
+    "url": "",
+    "vendor": "TGOS"
+}

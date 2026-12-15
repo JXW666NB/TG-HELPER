@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider 路径映射：共享缓存目录下的导出文件 -->
+<paths>
+    <cache-path name="shared" path="shared/" />
+</paths>

@@ -1,0 +1,22 @@
+# TGOS V3 partition table - full 32 MiB flash
+#
+# Layout:
+#   0x0009000  nvs          24 KiB   (settings)
+#   0x000f000  otadata       8 KiB   (OTA state)
+#   0x0011000  phy_init      4 KiB   (RF calibration)
+#   0x0020000  ota_0      8 MiB      (firmware slot A)
+#   0x0820000  ota_1      8 MiB      (firmware slot B)
+#   0x1020000  vfs       15.875 MiB  (MicroPython filesystem)
+#
+# MicroPython mounts the partition labelled "vfs" as the internal filesystem.
+# Both app slots are 8 MiB, which leaves plenty of room for the CJK font and
+# the planned sensor/audio/AI user modules.
+#
+# Name,   Type, SubType, Offset,     Size,      Flags
+nvs,      data, nvs,     0x9000,     0x6000,
+otadata,  data, ota,     0xf000,     0x2000,
+phy_init, data, phy,     0x11000,    0x1000,
+ota_0,    app,  ota_0,   0x20000,    0x800000,
+ota_1,    app,  ota_1,   0x820000,   0x800000,
+vfs,      data, fat,     0x1020000,  0x9e0000,
+model,    data, spiffs,  0x1a00000,  0x600000,

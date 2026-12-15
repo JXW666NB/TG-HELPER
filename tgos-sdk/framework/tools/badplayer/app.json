@@ -1,0 +1,8 @@
+{
+  "id": "badplayer",
+  "name": "坏苹果",
+  "version": "1.2.0",
+  "author": "TGOS demo",
+  "entry": "app.py",
+  "description": "Plays the Bad Apple animation and its song from the card, looping, 12 fps."
+}

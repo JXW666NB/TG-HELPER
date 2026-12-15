@@ -58,6 +58,23 @@ TG HELPER 会自动将以上参数注入**全部 8 个 AI 调用路径**，包�
 
 无需手动修改代码——所有配置通过 GUI 完成。
 
+##### 工具调用协议（function calling）
+
+TG HELPER 的 Agent 支持两种工具调用协议，可在 **设置 → API 设置 → 工具调用协议** 切换：
+
+| 模式 | 行为 | 适用场景 |
+|---|---|---|
+| **自动 auto**（默认） | 云端模型优先使用标准 OpenAI `tools` / `tool_calls`；若接口明确返回不支持 tools（400/404/422/501），本任务自动回退旧 JSON 协议并继续执行 | 绝大多数 OpenAI 兼容云端模型 |
+| **强制 native** | 始终使用标准 function calling；接口不支持时任务失败 | 确认支持 function calling 的模型（DeepSeek V4、Kimi、GPT-4o 等） |
+| **兼容 json** | 始终使用旧的 `<think>/<final>` JSON 文本协议 | 本地 Ollama/GGUF、老网关，或排查格式问题时 |
+
+说明：
+
+- 自动模式下，工具调用由模型直接发起（`tool_calls`），不再依赖模型手写 JSON；`todo_write` 是内置虚拟工具，用于维护任务清单。
+- 工具结果以 `tool` 消息回传；只读工具可并行，写操作始终串行。
+- 也可通过环境变量 `TG_TOOL_CALL_MODE=auto|native|json` 临时覆盖（优先级最高），便于排查。
+- 若某个模型在 auto 下把工具调用当普通文本输出（少数网关会静默丢弃 `tools`），请切到 `json` 模式。
+
 #### 3. 开始使用
 
 在底部输入框中输入需求，按 **Enter** 发送即可与 DeepSeek V4 驱动的 TG HELPER 交互。**Shift+Enter** 换行。

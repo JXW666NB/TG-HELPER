@@ -1,0 +1,25 @@
+# TGOS 新板 Kconfig 覆盖模板（复制为 sdkconfig.<name> 并按硬件修改）
+# 只写与上游默认不同的项；完整示例见 boards/TGOS_P4/sdkconfig.tgos_p4 与 boards/TGOS_S3_L2/sdkconfig.tgos_l2。
+
+# ---- Flash 与分区表 ----
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/TGOS_<NAME>/partitions-<name>.csv"
+
+# ---- PSRAM（按模块型号调整；音频/AI/帧缓冲需要 PSRAM）----
+# CONFIG_SPIRAM_MODE_OCT=y
+# CONFIG_SPIRAM_SPEED_80M=y
+
+# ---- Wi-Fi / 蓝牙 ----
+CONFIG_ESP_WIFI_ENABLED=y
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
+# P4 经 ESP-Hosted 连接 C5/C6 时由变体文件配置 SDIO 引脚（参考 TGOS_P4/sdkconfig.tgos_c5_pins）
+
+# ---- 摄像头 / 视频（仅带摄像头的板）----
+# CONFIG_CAMERA_OV5647=y
+# CONFIG_ESP_VIDEO_ENABLE_H264_VIDEO_DEVICE=y
+
+# ---- esp-sr 唤醒模型（带唤醒的板）----
+# CONFIG_MODEL_IN_FLASH=y
+# CONFIG_SR_MN_CN_MULTINET7_QUANT=y

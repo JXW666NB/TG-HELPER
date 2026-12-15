@@ -1,0 +1,30 @@
+# ===== 构建产物 / 归档（不参与版本控制）=====
+TG HELPER.zip
+*.zip
+*.APK
+*.apk
+TG_HELPER_MOBILE/build/
+TG_HELPER_MOBILE/.dart_tool/
+TG_HELPER_MOBILE/.gradle/
+TG_HELPER_MOBILE/android/.gradle/
+TG_HELPER_MOBILE/.idea/
+TG_HELPER_MOBILE/*.iml
+TG_HELPER_MOBILE/gradle_direct.log
+TG_HELPER_MOBILE/.flutter-plugins
+TG_HELPER_MOBILE/.flutter-plugins-dependencies
+_archive*/
+
+
+# ===== 运行数据 / 备份 / 生成物（v0.2.6 整理）=====
+*.pyc
+__pycache__/
+*.bak
+*.bak_*
+*.pre-tgos.bak
+TG HELPER/camera/
+TG HELPER/@AutomationLog.txt
+TG HELPER/web_ui/*.incomplete_*
+TG HELPER/ai_hardware/firmware/build/
+tgos-sdk/.work/
+tgos-sdk/.tmp/
+.tmp/

@@ -276,18 +276,22 @@ def type_into_app(text: str, window_title: str = None, field_name: str = None) -
 
 
 def _set_clipboard_silent(text: str):
-    try:
-        from PyQt6.QtWidgets import QApplication
-        app = QApplication.instance()
-        if app:
-            app.clipboard().setText(text)
-            return
-    except Exception:
-        pass
+    # 优先 pyperclip（Web 版无 PyQt6/QApplication）
     try:
         import pyperclip
         pyperclip.copy(text)
-    except ImportError:
+        return
+    except Exception:
+        pass
+    # 兜底：Windows 自带 PowerShell Set-Clipboard
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "$t = $input | Out-String; Set-Clipboard -Value $t"],
+            input=text, capture_output=True, timeout=10
+        )
+        return
+    except Exception:
         pass
 
 

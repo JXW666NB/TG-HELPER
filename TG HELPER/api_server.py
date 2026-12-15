@@ -21,6 +21,7 @@ from IOT_manager import iot_manager
 from tools import Tools
 from memory import Memory
 from config import config
+import uuid
 
 # 尝试导入 Flask，若失败则自动安装
 try:
@@ -32,6 +33,9 @@ except ImportError:
 
 # ==================== 初始化 ====================
 app = Flask(__name__)
+# Answer in raw UTF-8. With the default escape form every Chinese character came back as a \uXXXX
+# sequence, and the glasses, which print the bytes they receive, showed that escape instead of the sentence.
+app.json.ensure_ascii = False
 
 # 初始化 Tools（需要 memory 和 config）
 # 手机桥接没有交互确认框：需要确认的危险操作默认拒绝；
@@ -89,6 +93,11 @@ def _track_device_request():
             # 排除本机回环（GUI 定时查询 /api/bridge/devices 走 127.0.0.1）
             return
         name = request.headers.get("X-Device-Name", "").strip()
+        # The glasses announce themselves with X-Device-Kind: glasses. Without keeping that, every LAN client was
+        # filed as a phone, and the glasses showed up in the client table under the wrong kind.
+        kind = request.headers.get("X-Device-Kind", "").strip().lower()
+        if kind not in ("glasses", "phone"):
+            kind = ""
         now = time.time()
         with _devices_lock:
             d = _devices.get(ip)
@@ -96,10 +105,12 @@ def _track_device_request():
                 # 无设备名的请求（如调试/其他工具）不覆盖已有设备名
                 if name:
                     d["name"] = name
+                if kind:
+                    d["kind"] = kind
                 d["last_seen"] = now
                 d["count"] = d.get("count", 0) + 1
             else:
-                _devices[ip] = {"name": name or "未知设备", "last_seen": now, "count": 1}
+                _devices[ip] = {"name": name or "未知设备", "kind": kind or "phone", "last_seen": now, "count": 1}
     except Exception:
         pass
 
@@ -112,6 +123,297 @@ def _cleanup_devices():
 @app.before_request
 def _before_request():
     _track_device_request()
+
+# 手机中继的眼镜状态：眼镜上输验证码不方便，所以由已经连上眼镜的手机把状态报给电脑。
+# 键是眼镜名，值是 {"name","online","page","app","pending","at"}，超过 RELAY_TTL_S 未刷新即视为离线。
+_relay_glasses = {}
+_relay_lock = threading.Lock()
+RELAY_TTL_S = 25.0
+
+
+@app.route("/api/clients/relay", methods=["POST"])
+def api_clients_relay():
+    """手机把自己管理的眼镜状态报给电脑（手机 → 眼镜走 BLE，手机 → 电脑走本接口）。"""
+    from flask import request
+    data = request.get_json(silent=True) or {}
+    g = data.get("glasses") or {}
+    name = str(g.get("name") or "").strip()
+    if not name:
+        return make_response(False, error="缺少 glasses.name")
+    now = time.time()
+    with _relay_lock:
+        _relay_glasses[name] = {
+            "name": name,
+            "online": bool(g.get("online", True)),
+            "page": str(g.get("page") or ""),
+            "app": str(g.get("app") or ""),
+            "pending": int(g.get("pending") or 0),
+            "firmware": str(g.get("firmware") or ""),
+            "at": now,
+        }
+        # 清理长期没刷新的中继条目
+        for k in [k for k, v in _relay_glasses.items() if now - v["at"] > RELAY_TTL_S]:
+            del _relay_glasses[k]
+    return make_response(True, {"name": name, "relayed": True})
+
+
+
+
+# ---------------------------------------------------------------- LAN discovery
+#
+# Neither the phone nor the glasses should be configured with an address: both announce themselves on the broadcast
+# address and the computer answers, so whichever side starts first is found. The same listener keeps the client table
+# fresh from the announcements themselves, which is what makes "is the glasses or the phone online" answerable even
+# when the device is not polling the HTTP API.
+
+import socket
+import threading
+
+_UDP_PORT = 9999
+_UDP_MAGIC = "TGH-DISCOVER"
+_udp_started = False
+
+
+def _udp_device_note(payload, addr):
+    try:
+        info = json.loads(payload)
+    except Exception:
+        return False
+    if not isinstance(info, dict):
+        return False
+    kind = str(info.get("kind") or "").strip().lower()
+    if kind not in ("phone", "glasses", "pc", "lamp", "gateway"):
+        return False
+    name = str(info.get("name") or "").strip() or addr[0]
+    ip = addr[0]
+    if ip.startswith("127."):
+        return True
+    now = time.time()
+    with _devices_lock:
+        d = _devices.get(ip)
+        if d is None:
+            d = {"name": name, "kind": kind, "last_seen": now, "count": 1}
+            _devices[ip] = d
+        d["name"] = name
+        d["kind"] = kind
+        d["last_seen"] = now
+        d["udp"] = True
+        if info.get("port"):
+            d["port"] = int(info["port"])
+    return True
+
+
+def _local_ip_for(peer):
+    """本机连向 peer 时使用的源 IP（广播发现应答里 api 地址必须是电脑自己的 IP）。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((peer, 9))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:
+        return ""
+
+
+def _udp_loop():
+    global _udp_started
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind(("0.0.0.0", _UDP_PORT))
+    except Exception as exc:
+        print(f"[discovery] UDP {_UDP_PORT} 绑定失败: {exc}")
+        return
+    _udp_started = True
+    print(f"[discovery] UDP {_UDP_PORT} 监听中（广播发现）")
+    while True:
+        try:
+            data, addr = sock.recvfrom(1024)
+        except Exception:
+            continue
+        text = data.decode("utf-8", "replace").strip()
+        if not text:
+            continue
+        if text.startswith(_UDP_MAGIC) or text.startswith("TGOS-DISCOVER"):
+            reply = json.dumps({
+                "tgh": 1, "kind": "pc", "name": socket.gethostname(),
+                "port": 5001, "api": "http://%s:5001" % (_local_ip_for(addr[0]) or "127.0.0.1"),
+            }).encode("utf-8")
+            try:
+                sock.sendto(reply, addr)
+            except Exception:
+                pass
+            continue
+        _udp_device_note(text, addr)
+
+
+def _udp_discovery_start():
+    if _udp_started or getattr(_udp_discovery_start, "_thread", None) is not None:
+        return
+    t = threading.Thread(target=_udp_loop, daemon=True)
+    _udp_discovery_start._thread = t
+    t.start()
+
+
+
+
+def _merge_discovered(clients, known_names):
+    """Add devices that announced themselves over UDP but are not in the client table yet.
+
+    Broadcast discovery runs in its own process (lan_discovery.py) and writes what it hears to a small file, because
+    the glasses and the phone should not need the computer's address to show up here. Entries already present by name
+    are left alone: a polling device carries fresher detail than an announcement.
+    """
+    try:
+        import os
+        path = os.path.join(os.path.expanduser("~"), ".tgh_devices.json")
+        if not os.path.exists(path):
+            return
+        with open(path, "r", encoding="utf-8") as fh:
+            devices = json.load(fh)
+    except Exception:
+        return
+    now = time.time()
+    for ip, d in devices.items():
+        try:
+            kind = str(d.get("kind") or "").strip().lower()
+            if kind not in ("phone", "glasses", "tablet", "pc"):
+                continue
+            name = str(d.get("name") or ip)
+            if name in known_names or ip in known_names:
+                continue
+            age = now - float(d.get("last_seen") or 0)
+            clients.append({
+                "id": name,
+                "kind": "phone" if kind in ("phone", "tablet") else kind,
+                "name": name,
+                "online": age < 90,
+                "ip": ip,
+                "last_seen": d.get("last_seen"),
+                "idle_s": round(age, 1),
+                "pending": 0,
+                "battery": None,
+                "page": "",
+                "app": "",
+                "firmware": "",
+                "discovered": True,
+                "capabilities": ["notify", "task"],
+            })
+            known_names.add(name)
+        except Exception:
+            continue
+
+
+@app.route("/api/clients", methods=["GET"])
+def api_clients():
+    """统一客户端视图：手机与眼镜是同一层级的 TGH 客户端，用同一套协议接入。
+
+    手机通过 /api/agent/* 派任务并在请求头带 X-Device-Name，由 _devices 隐式登记；
+    眼镜在此基础上还会发 /api/glasses/heartbeat，因此额外带电量、页面、待取消息数。
+    两个来源合并成一张表，GUI 只需要看这一个接口。
+    """
+    clients = []
+    glasses_names = set()
+
+    if _GLASSES is not None:
+        try:
+            for snap in _GLASSES.all():
+                name = str(snap.get("name") or "").strip()
+                if name:
+                    glasses_names.add(name)
+                clients.append({
+                    "id": name,
+                    "kind": "glasses",
+                    "name": name,
+                    "online": bool(snap.get("online")),
+                    "ip": snap.get("ip") or "",
+                    "last_seen": snap.get("last_seen"),
+                    "idle_s": snap.get("idle_s"),
+                    "pending": snap.get("pending", 0),
+                    "battery": snap.get("battery"),
+                    "page": snap.get("page") or "",
+                    "app": snap.get("app") or "",
+                    "firmware": snap.get("firmware") or "",
+                    "capabilities": ["notify", "task", "install", "find", "voice"],
+                })
+        except Exception:
+            pass
+
+    now_r = time.time()
+    relayed_names = set()
+    with _relay_lock:
+        for name, g in list(_relay_glasses.items()):
+            if now_r - g["at"] > RELAY_TTL_S:
+                del _relay_glasses[name]
+                continue
+            if name in glasses_names:
+                continue                      # 眼镜自己也连上了电脑，直连数据更可信
+            relayed_names.add(name)
+            clients.append({
+                "id": name,
+                "kind": "glasses",
+                "name": name,
+                "online": bool(g["online"]),
+                "ip": "",
+                "last_seen": g["at"],
+                "idle_s": round(now_r - g["at"], 1),
+                "pending": g["pending"],
+                "battery": None,             # 眼镜没有电量计
+                "page": g["page"],
+                "app": g["app"],
+                "firmware": g["firmware"],
+                "relayed": True,             # 状态由手机中继
+                "capabilities": ["notify", "task", "install", "find", "voice"],
+            })
+
+    with _devices_lock:
+        _cleanup_devices()
+        for ip, d in _devices.items():
+            name = str(d.get("name") or "").strip() or ip
+            if name in glasses_names or name in relayed_names:
+                continue                      # 眼镜已经在上面的表里，别重复
+            clients.append({
+                "id": name,
+                "kind": d.get("kind") or "phone",
+                "name": name,
+                "online": True,
+                "ip": ip,
+                "last_seen": d.get("last_seen"),
+                "idle_s": round(time.time() - d.get("last_seen", time.time()), 1),
+                "pending": 0,
+                "battery": None,
+                "page": "",
+                "app": "",
+                "firmware": "",
+                "capabilities": ["notify", "task"],
+            })
+
+    _merge_discovered(clients, glasses_names | relayed_names)
+    clients.sort(key=lambda c: (0 if c["kind"] == "glasses" else 1, c["name"]))
+    return make_response(True, {
+        "count": len(clients),
+        "glasses": sum(1 for c in clients if c["kind"] == "glasses"),
+        "phones": sum(1 for c in clients if c["kind"] == "phone"),
+        "clients": clients,
+    })
+
+
+@app.route("/api/clients/notify", methods=["POST"])
+def api_clients_notify():
+    """给某个客户端推一条通知（手机走任务通道不需要，眼镜走下行队列）。"""
+    from flask import request
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return make_response(False, error="缺少 text")
+    if _GLASSES is None:
+        return make_response(False, error="眼镜登记模块不可用")
+    ok = bool(_GLASSES.notify("TG HELPER", text, name))
+    return make_response(ok, {"name": name, "queued": ok})
+
 
 @app.route("/api/bridge/devices", methods=["GET"])
 def api_bridge_devices():
@@ -130,6 +432,54 @@ def api_bridge_devices():
     return make_response(True, {"count": len(devices), "devices": devices})
 
 # ==================== 设备管理 API ====================
+def _iot_push_watch():
+    """Tell the glasses the moment the device table changes.
+
+    Polling got the delay down to eleven seconds, but the wearer asked for immediate, and the question channel already
+    does exactly this. The table is hashed every couple of seconds; when the hash moves, one short message of kind iot is
+    queued and the glasses fetch the list on receipt.
+    """
+    last = None
+    while True:
+        try:
+            with app.test_request_context():
+                payload = _devices_payload() if "_devices_payload" in globals() else None
+            snap = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+            if last is not None and snap != last:
+                _GLASSES.enqueue("iot", {"changed": 1}, "TGOS-P4")
+                print("[iot-push] device table changed, queued", file=sys.stderr, flush=True)
+            last = snap
+        except Exception:
+            pass
+        time.sleep(2.0)
+
+
+@app.route("/api/glasses/ping_iot", methods=["POST", "GET"])
+def glasses_ping_iot():
+    """Test hook: queue an iot message so the reaction can be observed without adding a device."""
+    _GLASSES.enqueue("iot", {"changed": 1}, request.headers.get("X-Device-Name", "TGOS-P4"))
+    return make_response(True, {"queued": 1})
+
+
+@app.route("/api/iot/control", methods=["POST"])
+def iot_control_by_body():
+    """Control a device by sending its name in the body.
+
+    The glasses build request URLs in C; percent-encoding a Chinese device name there is avoidable, so this endpoint takes
+    the name in JSON instead of the path.
+    """
+    data = request.get_json(silent=True) or {}
+    name = (data.get("device") or "").strip()
+    cmd = (data.get("command") or "").strip()
+    if not name or not cmd:
+        return make_response(False, error="device and command are required")
+    dev = iot_manager.get_device(name)
+    if not dev:
+        return make_response(False, error=f"Device '{name}' not found")
+    result = iot_manager.send_to_device(name, cmd)
+    return make_response(True, {"result": result})
+
+
 @app.route("/api/devices", methods=["GET"])
 @require_api_key
 def list_devices():
@@ -383,13 +733,84 @@ def bridge_info():
         hostname = "unknown"
     return make_response(True, {
         "name": "TG HELPER Bridge",
-        "version": getattr(config, "banben", "V0.2.5"),
+        "version": getattr(config, "banben", "V0.2.6"),
         "hostname": hostname,
         "auth_required": bool(API_KEY),
         "features": ["agent_task", "memory_sync", "iot", "tools"],
     })
 
 # ==================== 手机委派任务到电脑 Agent ====================
+# ==================== 设备委托 → Web 聊天区消息 ====================
+# 台灯/眼镜通过 5001 桥接委托的任务，完成后除了回传给设备，也会像 QQ/微信消息那样
+# 通过 SSE 出现在 TG HELPER 的聊天窗口（type=device_user / device_ai，source=设备名）。
+_CHAT_PUBLISH = None
+
+
+def set_chat_publisher(fn):
+    global _CHAT_PUBLISH
+    _CHAT_PUBLISH = fn
+
+
+def _publish_chat_event(kind, text, source):
+    try:
+        if _CHAT_PUBLISH is not None and text:
+            _CHAT_PUBLISH(kind, str(text), str(source or "设备"))
+    except Exception:
+        pass
+
+
+# 由 Web 聊天线路（与输入框相同）执行的任务：完成后不再额外推 device_ai 气泡（聊天流里已经显示）
+_WEBCHAT_TASKS = set()
+
+
+def mark_webchat_task(task_id, flag=True):
+    try:
+        if flag:
+            _WEBCHAT_TASKS.add(task_id)
+        else:
+            _WEBCHAT_TASKS.discard(task_id)
+    except Exception:
+        pass
+
+
+def _is_webchat_task(task_id):
+    try:
+        return task_id in _WEBCHAT_TASKS
+    except Exception:
+        return False
+
+
+def _decode_header_text(value):
+    """HTTP 头按 latin-1 解码；设备（台灯/眼镜）把 UTF-8 中文名直接放头里，这里还原成原文。"""
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except Exception:
+        return value
+
+
+def _device_source_from_task(task):
+    """从任务前缀 [来自智能台灯/台灯L2] / [来自智能眼镜/TGOS-P4] 还原聊天区显示名。"""
+    task = str(task or "")
+    if "来自智能台灯" in task:
+        base = "台灯"
+    elif "来自智能眼镜" in task:
+        base = "眼镜"
+    else:
+        return ""
+    try:
+        seg = task[task.find("来自"):].split("]", 1)[0]
+        if "/" in seg:
+            name = seg.split("/", 1)[1].strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return base
+
+
 class AgentTaskRunner:
     """执行手机/平板委派的电脑 Agent 任务。
 
@@ -464,6 +885,7 @@ class AgentTaskRunner:
 
     @classmethod
     def _mark_done(cls, task_id: str, final: str, messages=None):
+        origin = ""
         with cls._task_lock:
             rec = cls._active_tasks.get(task_id)
             if rec:
@@ -472,15 +894,38 @@ class AgentTaskRunner:
                 if messages:
                     rec["messages"] = messages
                 rec["updated_at"] = time.time()
+                origin = str(rec.get("task", ""))
+        # Give the answer back to the glasses that asked. Before this the result only existed in the task table on the
+        # computer, so the wearer was never told what came of the request.
+        try:
+            if final and _GLASSES is not None and "来自智能眼镜" in origin:
+                _GLASSES.enqueue("say", {"text": str(final)[:900]}, _glasses_name())
+        except Exception:
+            pass
+        # 同时把设备委托的回答显示到 TG HELPER 聊天窗口（与 QQ 消息一致）
+        try:
+            src_label = _device_source_from_task(origin)
+            if final and src_label and not _is_webchat_task(task_id):
+                _publish_chat_event("device_ai", str(final), src_label)
+        except Exception:
+            pass
 
     @classmethod
     def _mark_error(cls, task_id: str, error: str):
+        origin = ""
         with cls._task_lock:
             rec = cls._active_tasks.get(task_id)
             if rec:
                 rec["status"] = "error"
                 rec["error"] = str(error)
                 rec["updated_at"] = time.time()
+                origin = str(rec.get("task", ""))
+        try:
+            src_label = _device_source_from_task(origin)
+            if src_label and not _is_webchat_task(task_id):
+                _publish_chat_event("device_ai", "任务执行失败：" + str(error), src_label)
+        except Exception:
+            pass
 
     @classmethod
     def get_status(cls, task_id: str):
@@ -567,6 +1012,20 @@ def api_agent_task():
     if not data or not data.get("task"):
         return make_response(False, error="Missing 'task' field")
     task = data["task"]
+    # Where the user is speaking from. The glasses reach this endpoint exactly like the phone, and the agent must know
+    # it: a task typed on a phone and a task spoken through the glasses need different answers.
+    device_kind = (request.headers.get("X-Device-Kind")
+                   or data.get("device_kind") or "phone").strip().lower()
+    device_name = _decode_header_text(request.headers.get("X-Device-Name") or data.get("device_name") or "")
+    raw_task = str(task)
+    # 设备委托：先像 QQ 消息一样把“设备说的话”推到 TG HELPER 聊天区
+    if device_kind in ("glasses", "lamp"):
+        label = device_name or ("智能眼镜" if device_kind == "glasses" else "智能台灯")
+        _publish_chat_event("device_user", raw_task, label)
+    if device_kind == "glasses":
+        task = ("[来自智能眼镜" + (("/" + device_name) if device_name else "") + "] " + task)
+    elif device_kind == "lamp":
+        task = ("[来自智能台灯" + (("/" + device_name) if device_name else "") + "] " + task)
     persona = data.get("persona", getattr(config, 'current_personality', 'TGAI'))
     auto_confirm = data.get("auto_confirm", True)
     max_iterations = int(data.get("max_iterations", 30))
@@ -620,7 +1079,7 @@ def api_agent_status():
             "model": config.ai_model,
             "base_url": config.ai_base_url,
             "long_term_count": mem_count,
-            "bridge_version": getattr(config, 'banben', 'V0.2.5'),
+            "bridge_version": getattr(config, 'banben', 'V0.2.6'),
         })
     except Exception as e:
         return make_response(False, error=str(e))
@@ -755,11 +1214,85 @@ def glasses_inbox():
         limit = max(1, min(16, int(request.args.get("limit") or 8)))
     except Exception:
         limit = 8
+    msgs = sess.drain(since=since, limit=limit)
+    # Hand back only the newest question. The queue keeps whatever was never acknowledged, and the glasses were
+    # answering a stale question from hours earlier while the fresh one waited behind it.
+    if len(msgs) > 1:
+        msgs = msgs[-1:]
     return make_response(True, {
-        "messages": sess.drain(since=since, limit=limit),
+        "messages": msgs,
         "next_since": since,
         "online": sess.online,
     })
+
+
+_boot_purge_done = False
+_ask_lock = threading.Lock()
+_ask_pending = {}
+
+
+@app.route("/api/glasses/ask", methods=["POST"])
+@require_api_key
+def glasses_ask():
+    """Ask the wearer a question on the glasses and wait for the gesture.
+
+    Body: {"name": optional, "text": "...", "kind": "yesno"|"choice", "wait_s": 60}
+    Right swipe answers 1 (agree / A), left answers 2 (refuse / B). Returns {"answer": 0|1|2, "answered": bool}.
+    The desktop agent calls this through its tool; a timeout means the wearer did not answer, which is not "no".
+    """
+    data = request.get_json(silent=True) or {}
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return make_response(False, error="missing text")
+    kind = 1 if str(data.get("kind") or "yesno").lower() in ("choice", "ab") else 0
+    try:
+        wait_s = float(data.get("wait_s") or 60)
+    except Exception:
+        wait_s = 60.0
+    wait_s = max(1.0, min(600.0, wait_s))
+    if _GLASSES is None:
+        return make_response(False, error="glasses registry unavailable")
+    ask_id = uuid.uuid4().hex[:10]
+    ev = threading.Event()
+    with _ask_lock:
+        _ask_pending[ask_id] = {"event": ev, "answer": 0, "at": time.time()}
+    # A new question supersedes any that is still queued: otherwise the wearer answers an old one and the agent
+    # waiting for this one times out, which is exactly what the field tests kept producing.
+    try:
+        sess = _GLASSES.session(_glasses_name())
+        with _ask_lock:
+            stale = [m for m in getattr(sess, "_pending", []) if m.get("kind") == "ask"]
+            if stale:
+                sess._pending = [m for m in sess._pending if m.get("kind") != "ask"]
+    except Exception:
+        pass
+    _GLASSES.enqueue("ask", {"ask_id": ask_id, "text": text, "kind": kind}, _glasses_name())
+    answered = ev.wait(wait_s)
+    with _ask_lock:
+        rec = _ask_pending.pop(ask_id, {"answer": 0})
+    return make_response(True, {"ask_id": ask_id, "answered": bool(answered),
+                                "answer": int(rec.get("answer") or 0), "kind": kind})
+
+
+@app.route("/api/glasses/answer", methods=["POST"])
+@require_api_key
+def glasses_answer():
+    """The glasses report what the wearer chose: 1 agree/A, 2 refuse/B."""
+    data = request.get_json(silent=True) or {}
+    ask_id = str(data.get("ask_id") or "").strip()
+    try:
+        ans = int(data.get("answer") or 0)
+    except Exception:
+        ans = 0
+    with _ask_lock:
+        rec = _ask_pending.get(ask_id)
+        print("[glasses-answer] got ask_id=%r answer=%d waiting=%r" % (ask_id, ans, list(_ask_pending.keys())),
+              file=sys.stderr, flush=True)
+        if rec is None:
+            return make_response(False, error="unknown or expired ask_id")
+        rec["answer"] = ans
+        rec["event"].set()
+    return make_response(True, {"ask_id": ask_id, "answer": ans})
 
 
 @app.route("/api/glasses/ack", methods=["POST"])
@@ -777,6 +1310,14 @@ def glasses_ack():
     sess = _GLASSES.session(name)
     sess.touch(ip=request.remote_addr)
     dropped = sess.ack(up_to)
+    # The registry's ack bookkeeping did not actually remove the message from the pending list, so the same question
+    # came back on every poll and the wearer kept answering it instead of the current one. Drop it here as well.
+    try:
+        before = len(sess._pending)
+        sess._pending = [m for m in sess._pending if int(m.get("id", 0)) > up_to]
+        dropped = max(dropped, before - len(sess._pending))
+    except Exception:
+        pass
     return make_response(True, {"dropped": dropped, "up_to": up_to})
 
 
@@ -968,4 +1509,7 @@ def main():
     app.run(host=args.host, port=args.port, debug=args.debug, threaded=True)
 
 if __name__ == "__main__":
+    _udp_discovery_start()
+    threading.Thread(target=_iot_push_watch, daemon=True).start()
+    print("[iot-push] watcher started", file=sys.stderr, flush=True)
     main()

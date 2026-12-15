@@ -1,18 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-OpenClaw 插件适配器（PyQt6 版本）
+OpenClaw 插件适配器（Web 版）
+说明：PyQt6 设置面板已改为延迟导入，未安装 PyQt6 时模块仍可正常导入。
 """
 import os
 import json
 from typing import Dict, Any, Optional, List, Callable
-
-from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QPushButton, QLineEdit, QCheckBox, QTextEdit, QFrame,
-    QDialog, QMessageBox
-)
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QFont
 
 from .base_adapter import BaseAdapter
 from ..base import PluginV2, HostAPI, PluginManifest
@@ -180,6 +173,7 @@ class OpenClawAdapter(BaseAdapter):
 
             def get_settings_ui(self, parent):
                 from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QWidget
+                from PyQt6.QtGui import QFont
 
                 top = QDialog(parent)
                 top.setWindowTitle("通道控制台")
@@ -375,6 +369,9 @@ class OpenClawAdapter(BaseAdapter):
         return OpenClawChannelPlugin()
 
     def generate_gui_config_panel(self, parent, config: Dict[str, Any], save_callback) -> Any:
+        from PyQt6.QtWidgets import (QWidget, QGridLayout, QHBoxLayout, QLabel,
+                                     QPushButton, QLineEdit, QCheckBox, QMessageBox)
+        from PyQt6.QtGui import QFont
         schema = self.metadata.get("configSchema", {})
         ui_hints = self.metadata.get("uiHints", {})
         properties = schema.get("properties", {})

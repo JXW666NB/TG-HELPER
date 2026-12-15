@@ -18,7 +18,7 @@ import requests
 import random
 import asyncio
 from datetime import datetime
-from openai import OpenAI
+from openai import OpenAI, OpenAIError
 from config import config
 from skill_manager import SkillManager
 
@@ -30,9 +30,9 @@ def _deepseek_sdk_params(model_name):
     if getattr(config, 'deepseek_thinking_enabled', False):
         params['reasoning_effort'] = getattr(config, 'deepseek_reasoning_effort', 'high')
         params['extra_body'] = {"thinking": {"type": "enabled"}}
-    ctx = getattr(config, 'deepseek_context_window', 0)
-    if ctx:
-        params['max_tokens'] = ctx
+    # 注意：不要在这里返回 max_tokens。
+    # 调用方（analyze_image/video 等）已经显式传了 max_tokens，
+    # 这里再塞一个会触发 "got multiple values for keyword argument 'max_tokens'"。
     return params
 
 
@@ -128,9 +128,16 @@ class Tools:
                         continue
                 return data.decode('utf-8', errors='replace')
 
+            # 截断超长输出（如 dir 列出数百个文件），防止记忆文件与上下文膨胀
+            def _truncate_output(s: str) -> str:
+                MAX_OUTPUT_CHARS = 6000
+                if len(s) <= MAX_OUTPUT_CHARS:
+                    return s
+                return s[:MAX_OUTPUT_CHARS] + f"\n...(输出过长已截断，共{len(s)}字符，仅保留前{MAX_OUTPUT_CHARS}字符)"
+
             return {
-                "stdout": _safe_decode(result.stdout),
-                "stderr": _safe_decode(result.stderr),
+                "stdout": _truncate_output(_safe_decode(result.stdout)),
+                "stderr": _truncate_output(_safe_decode(result.stderr)),
                 "returncode": result.returncode
             }
         except Exception as e:
@@ -210,6 +217,73 @@ class Tools:
         except Exception as e:
             return f"ERROR: Failed to write file: {str(e)}"
 
+    def edit_file(self, filepath: str, old_string: str, new_string: str = "", replace_all: bool = False):
+        """精确替换文件中的一段文本（类似 IDE 查找替换，行号漂移免疫，只改目标不碰其他内容）。
+
+        filepath: 文件路径
+        old_string: 要替换的原文（必须在文件中存在，且默认要求唯一；含缩进/换行需完全一致）
+        new_string: 替换后的新文本（可为空=删除该段）
+        replace_all: True=替换所有匹配（多次出现时用）；False=仅替换唯一匹配
+
+        用法示例：
+        - 改一行：edit_file(filepath="config.py", old_string="port = 8080", new_string="port = 9090")
+        - 改多行：old_string/new_string 里包含换行
+        - 删除一段：edit_file(filepath="a.py", old_string="旧代码段...", new_string="")
+        """
+        filepath = self._expand_path(filepath)
+        if not os.path.isfile(filepath):
+            return f"ERROR: 文件不存在: {filepath}"
+        if not old_string:
+            return "ERROR: old_string 不能为空"
+        try:
+            with open(filepath, 'r', encoding='utf-8') as f:
+                content = f.read()
+        except Exception as e:
+            return f"ERROR: 读取文件失败: {e}"
+        count = content.count(old_string)
+        if count == 0:
+            return f"ERROR: 未在文件中找到 old_string（请用 read_file_lines 查看实际内容，确保原文完全一致，含缩进和换行）"
+        if count > 1 and not replace_all:
+            return f"ERROR: old_string 在文件中出现 {count} 次，不唯一。请补充更多上下文使原文唯一，或设置 replace_all=true"
+        if replace_all:
+            new_content = content.replace(old_string, new_string)
+        else:
+            new_content = content.replace(old_string, new_string, 1)
+        try:
+            with open(filepath, 'w', encoding='utf-8') as f:
+                f.write(new_content)
+        except Exception as e:
+            return f"ERROR: 写入文件失败: {e}"
+        return f"SUCCESS: 已替换 {count if replace_all else 1} 处 ({filepath})"
+
+    def read_file_lines(self, filepath: str, start_line: int = 1, end_line: int = None):
+        """按行号范围读取文件内容（用于精确定位要修改的位置，配合 edit_file 使用）。
+
+        filepath: 文件路径
+        start_line: 起始行号（从1开始）
+        end_line: 结束行号（含）；不传则读到末尾
+        """
+        filepath = self._expand_path(filepath)
+        if not os.path.isfile(filepath):
+            return f"ERROR: 文件不存在: {filepath}"
+        try:
+            with open(filepath, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
+        except Exception as e:
+            return f"ERROR: 读取文件失败: {e}"
+        total = len(lines)
+        try:
+            start = max(1, int(start_line))
+            end = total if end_line is None else min(total, int(end_line))
+        except (TypeError, ValueError):
+            return "ERROR: 行号必须是整数"
+        if start > total:
+            return f"ERROR: start_line({start}) 超出文件总行数({total})"
+        if start > end:
+            return f"ERROR: start_line({start}) 大于 end_line({end})"
+        seg = "".join(lines[start - 1:end])
+        return f"SUCCESS: {filepath} 第{start}-{end}行（共{total}行）：\n{seg}"
+
     def delete_file(self, filepath: str):
         """删除文件（可配置确认）"""
         filepath = self._expand_path(filepath)
@@ -258,15 +332,20 @@ class Tools:
         if not os.path.isdir(prompt_dir):
             return "ERROR: tool_prompts 目录不存在"
         keyword_lower = keyword.lower().strip()
+        matched = []
         for fname in os.listdir(prompt_dir):
             if keyword_lower in fname.lower():
-                filepath = os.path.join(prompt_dir, fname)
-                try:
-                    with open(filepath, 'r', encoding='utf-8') as f:
-                        content = f.read()
-                    return f"SUCCESS: 已读取 {fname}\n\n{content}"
-                except Exception as e:
-                    return f"ERROR: 读取失败: {e}"
+                matched.append(fname)
+        if matched:
+            # 优先文件名以关键词开头（更精确），其次按文件名长度升序，避免歧义（如"子Agent"匹配到"AI音乐作曲（子Agent架构…）"）
+            matched.sort(key=lambda f: (0 if f.lower().startswith(keyword_lower) else 1, len(f)))
+            fname = matched[0]
+            try:
+                with open(os.path.join(prompt_dir, fname), 'r', encoding='utf-8') as f:
+                    content = f.read()
+                return f"SUCCESS: 已读取 {fname}\n\n{content}"
+            except Exception as e:
+                return f"ERROR: 读取失败: {e}"
         # 没找到，列出所有可用文件
         files = [f for f in os.listdir(prompt_dir) if f.endswith('.txt')]
         return f"ERROR: 未找到包含 '{keyword}' 的工具文件。\n可用文件列表:\n" + "\n".join(f"  - {f}" for f in files)
@@ -454,7 +533,7 @@ CPU使用率: {cpu_percent}%
             return f"ERROR: 搜索失败: {str(e)}"
 
     # ==================== AI 图片生成 ====================
-    def generate_image(self, prompt: str, size: str = None, n: int = 1, reference_images=None):
+    def generate_image(self, prompt: str, size: str = None, n: int = 1, reference_images: list = None):
         """AI 文生图/图生图：根据文本描述 + 可选参考图生成图片。
         
         size 支持: "1024x1024" 像素尺寸 或 "1:1"/"16:9"/"9:16"/"4:3"/"3:4" 等比例字符串。
@@ -469,6 +548,85 @@ CPU使用率: {cpu_percent}%
             return result
         except Exception as e:
             return f"ERROR: 图片生成失败: {str(e)}"
+
+    def show_image(self, path: str):
+        """把一张图片展示给用户看（聊天框会直接显示图片，点击可在文件管理器中打开）。
+        path: 本地图片文件路径（png/jpg/jpeg/gif/bmp/webp）。"""
+        path = self._expand_path(path)
+        if not os.path.exists(path):
+            return f"ERROR: 图片不存在: {path}"
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'):
+            return f"ERROR: 不是图片文件: {path}"
+        return f"SUCCESS: 图片: {path}"
+
+    def spawn_subagent(self, agent_type: str = "auto", task: str = "", max_depth: int = 2):
+        """启动一个子Agent（兵）执行任务，等待其完成后返回结果。
+
+        兵种：
+        - 侦察兵：只读侦察与信息收集（不能修改文件/执行命令），适合搜索、查看、分析
+        - 工兵：全套工具执行具体任务（写代码、生成文件、下载、整理数据等）
+        - 探子：浏览器专属操作与采集（导航、点击、填表、提取、截图）
+        - auto（默认）：系统根据任务描述自动判断该派哪个兵
+
+        agent_type: 兵种名（侦察兵/工兵/探子/auto，支持模糊匹配）
+        task: 给子Agent的任务描述（要具体、可执行）
+        max_depth: 子Agent嵌套深度上限（默认2，防止失控）
+
+        适用场景：任务可独立拆分的子任务（如搜索资料、分析文件、爬取网页、生成独立文件），
+        子Agent运行时会实时输出其上下文日志，完成后返回最终结果。"""
+        depth = getattr(self, 'subagent_depth', 0)
+        from subagents import run_subagent
+        return run_subagent(agent_type, task, self,
+                            getattr(self, 'subagent_callback', None),
+                            getattr(self, 'subagent_id', None),
+                            depth, max_depth)
+
+    def ask_user(self, question: str = "", options: list = None, allow_multiple: bool = False,
+                 allow_text: bool = True, timeout: int = 600):
+        """向用户提问并等待回答（聊天框会渲染单选/多选表单，用户点击确认后返回结果）。
+
+        question: 问题文本
+        options: 选项列表（单选=radio，多选=checkbox）；不传则纯文本输入
+        allow_multiple: True=多选，False=单选
+        allow_text: 是否允许用户自由文本补充（默认允许）
+        timeout: 等待超时秒数（默认600，用户不回答则自动取消）
+
+        适用场景：需要用户拍板的选择（如"选哪个方案""是否继续""挑几张图片"）、
+        需要用户输入的信息（如"告诉我你的账号""写下你的要求"）。
+
+        ⚠️ 注意：ask_user 必须单独调用（会阻塞等待用户回答），绝对不要放进 actions 并行列表。"""
+        import uuid
+        import threading
+        question = str(question or "").strip()
+        if not question:
+            return "ERROR: 请提供 question 参数（要向用户提问的内容）。"
+        registry = getattr(self, 'ask_registry', None)
+        if not registry:
+            return "ERROR: 当前环境不支持向用户提问。"
+        # 规范化选项（支持列表或字符串）
+        opts = []
+        if isinstance(options, (list, tuple)):
+            opts = [str(o).strip() for o in options if str(o).strip()]
+        elif isinstance(options, str) and options.strip():
+            opts = [o.strip() for o in re.split(r'[,\n;；]', options) if o.strip()]
+        payload = {"id": uuid.uuid4().hex[:12], "question": question, "options": opts,
+                   "allow_multiple": bool(allow_multiple), "allow_text": bool(allow_text),
+                   "timeout": int(timeout)}
+        evt = threading.Event()
+        holder = {"answer": None}
+        with registry["lock"]:
+            registry["pending"][payload["id"]] = {"event": evt, "answer": holder}
+        push = getattr(self, 'ask_push', None)
+        if push:
+            push(payload)
+        evt.wait(timeout=int(timeout))
+        with registry["lock"]:
+            registry["pending"].pop(payload["id"], None)
+        ans = holder["answer"]
+        if ans is None:
+            return "INFO: 用户未在时限内回答，提问已取消。请改用其他方式推进或重试。"
+        return "SUCCESS: 用户回答：" + str(ans)
 
     # ==================== 多模态分析 ====================
     def analyze_image(self, image_path: str, prompt: str = "请描述图片的内容。"):
@@ -1114,6 +1272,282 @@ CPU使用率: {cpu_percent}%
         return f"SUCCESS: 已添加到长期记忆: {text}"
 
     # ==================== QQ 文件发送 ====================
+    def read_qq_chat_history(self, target_type: str, target_id: str, count: int = 50):
+        """读取 QQ 群聊或私聊最近聊天记录（只读）。target_type=group/private，target_id=群号或QQ号，count=条数(1-300)"""
+        if not config.napcat_http_url:
+            return "ERROR: NapCat HTTP 地址未配置"
+        target_type = str(target_type or "").strip()
+        target_id = str(target_id or "").strip()
+        if target_type not in ("group", "private"):
+            return "ERROR: target_type 必须是 'group' 或 'private'"
+        if not target_id:
+            return "ERROR: target_id 不能为空"
+        headers = {}
+        if config.napcat_access_token:
+            headers["Authorization"] = f"Bearer {config.napcat_access_token}"
+
+        # 允许传群名/昵称：先通过群列表/好友列表解析成数字 ID
+        if not target_id.isdigit():
+            list_api = "/get_group_list" if target_type == "group" else "/get_friend_list"
+            try:
+                lr = requests.post(config.napcat_http_url.rstrip("/") + list_api,
+                                   json={}, headers=headers, timeout=15)
+                lr.raise_for_status()
+                items = lr.json().get("data") or []
+                hit = None
+                for it in items if isinstance(items, list) else []:
+                    name = str(it.get("group_name") if target_type == "group"
+                               else (it.get("remark") or it.get("nickname") or ""))
+                    if target_id in name:
+                        hit = it
+                        break
+                if not hit:
+                    return f"ERROR: 找不到 QQ {target_type}：{target_id}"
+                target_id = str(hit.get("group_id") if target_type == "group"
+                                else hit.get("user_id"))
+            except Exception as e:
+                return f"ERROR: 解析 QQ {target_type} 名称失败: {e}"
+        try:
+            count = max(1, min(int(count or 50), 300))
+        except Exception:
+            count = 50
+        api = "/get_group_msg_history" if target_type == "group" else "/get_friend_msg_history"
+        params = {"count": count}
+        if target_type == "group":
+            params["group_id"] = int(target_id)
+        else:
+            params["user_id"] = int(target_id)
+        try:
+            r = requests.post(config.napcat_http_url.rstrip("/") + api,
+                              json=params, headers=headers, timeout=15)
+            r.raise_for_status()
+            data = r.json()
+            if data.get("status") not in (None, "ok"):
+                return f"ERROR: 读取 QQ 聊天记录失败: {data}"
+            payload = data.get("data") or {}
+            msgs = payload.get("messages") if isinstance(payload, dict) else payload
+            if not isinstance(msgs, list):
+                return "ERROR: NapCat 没有返回 messages 列表"
+            try:
+                msgs = sorted(msgs, key=lambda m: int(m.get("time") or 0))
+            except Exception:
+                pass
+            msgs = msgs[-count:]
+
+            def _seg_text(m):
+                raw = str(m.get("raw_message") or "")
+                segs = m.get("message")
+                if isinstance(segs, list):
+                    parts = []
+                    for seg in segs:
+                        if not isinstance(seg, dict):
+                            continue
+                        typ = str(seg.get("type") or "")
+                        dd = seg.get("data") or {}
+                        if typ == "text":
+                            parts.append(str(dd.get("text") or ""))
+                        elif typ == "at":
+                            parts.append("@" + str(dd.get("qq") or ""))
+                        elif typ == "image":
+                            parts.append("[图片]")
+                        elif typ == "file":
+                            parts.append("[文件]" + str(dd.get("file") or ""))
+                        elif typ == "record":
+                            parts.append("[语音]")
+                        elif typ == "video":
+                            parts.append("[视频]")
+                        elif typ == "face":
+                            parts.append("[表情]")
+                        else:
+                            parts.append(f"[{typ}]")
+                    text = "".join(parts)
+                    return text if text.strip() else raw
+                return raw
+
+            lines = []
+            for m in msgs:
+                sender = m.get("sender") or {}
+                name = str(sender.get("card") or sender.get("nickname")
+                           or sender.get("user_id") or "未知")
+                text = re.sub(r"\s+", " ", _seg_text(m)).strip()
+                if not text:
+                    continue
+                if len(text) > 300:
+                    text = text[:300] + "…"
+                stamp = ""
+                try:
+                    stamp = datetime.fromtimestamp(int(m.get("time") or 0)).strftime("%m-%d %H:%M")
+                except Exception:
+                    pass
+                lines.append(f"[{stamp}] {name}: {text}" if stamp else f"{name}: {text}")
+            if not lines:
+                return f"SUCCESS: QQ {target_type} {target_id} 最近没有可读取的聊天记录"
+            out = (f"SUCCESS: QQ {target_type} {target_id} 最近 {len(lines)} 条聊天记录：\n"
+                   + "\n".join(lines))
+            if len(out) > 9000:
+                out = out[:9000] + "\n…（记录过长已截断）"
+            return out
+        except Exception as e:
+            return f"ERROR: 读取 QQ 聊天记录失败: {e}"
+
+    def read_wechat_chat_history(self, target: str, count: int = 50):
+        """读取微信群聊或私聊最近聊天记录（只读）。target=群名或联系人备注，count=条数(1-300)"""
+        try:
+            from wechat_wechatauto import get_chat_history
+            return get_chat_history(target, count)
+        except Exception as e:
+            return f"ERROR: 微信聊天记录读取工具不可用: {e}"
+
+    def list_qq_chats(self, kind: str = "all", limit: int = 200, with_activity: bool = False):
+        """列出 QQ 群聊和好友（只读）。kind=all/groups/friends，limit=每类最多返回数量，with_activity=附带每个群最新消息时间"""
+        if not config.napcat_http_url:
+            return "ERROR: NapCat HTTP 地址未配置"
+        kind = str(kind or "all").strip().lower()
+        if kind in ("group", "群", "群聊"):
+            kind = "groups"
+        if kind in ("friend", "好友"):
+            kind = "friends"
+        if kind not in ("all", "groups", "friends"):
+            return "ERROR: kind 必须是 all/groups/friends"
+        try:
+            limit = max(1, min(int(limit or 200), 500))
+        except Exception:
+            limit = 200
+        headers = {}
+        if config.napcat_access_token:
+            headers["Authorization"] = f"Bearer {config.napcat_access_token}"
+        base = config.napcat_http_url.rstrip("/")
+        out = []
+
+        def _list(action):
+            r = requests.post(base + action, json={}, headers=headers, timeout=15)
+            r.raise_for_status()
+            data = r.json()
+            if data.get("status") not in (None, "ok"):
+                raise RuntimeError(str(data))
+            return data.get("data") or []
+
+        try:
+            if kind in ("all", "groups"):
+                groups = _list("/get_group_list")[:limit]
+                out.append(f"【QQ群】{len(groups)} 个（最多显示 {limit} 个）")
+                activity = {}
+                if with_activity and groups:
+                    def _latest(g):
+                        try:
+                            rr = requests.post(base + "/get_group_msg_history",
+                                               json={"group_id": int(g.get("group_id")), "count": 1},
+                                               headers=headers, timeout=5)
+                            msgs = (rr.json().get("data") or {}).get("messages") or []
+                            return int(g.get("group_id")), int(msgs[-1].get("time") or 0) if msgs else 0
+                        except Exception:
+                            return int(g.get("group_id")), -1
+                    try:
+                        from concurrent.futures import ThreadPoolExecutor
+                        with ThreadPoolExecutor(max_workers=8) as ex:
+                            for gid, ts in ex.map(_latest, groups):
+                                activity[gid] = ts
+                    except Exception:
+                        activity = {}
+                for g in groups:
+                    gid = int(g.get("group_id") or 0)
+                    line = f"- {g.get('group_name') or '-'}（{g.get('group_id')}）"
+                    if with_activity:
+                        ts = activity.get(gid, -1)
+                        if ts == -1:
+                            line += " 最新：查询失败"
+                        elif ts == 0:
+                            line += " 最新：无"
+                        else:
+                            try:
+                                dt = datetime.fromtimestamp(ts)
+                                age = max(0, int((time.time() - ts) / 60))
+                                line += f" 最新：{dt.strftime('%m-%d %H:%M')}（{age}分钟前）"
+                            except Exception:
+                                line += " 最新：时间未知"
+                    out.append(line)
+            if kind in ("all", "friends"):
+                friends = _list("/get_friend_list")[:limit]
+                out.append(f"【QQ好友】{len(friends)} 个（最多显示 {limit} 个）")
+                for f in friends:
+                    name = f.get("remark") or f.get("nickname") or f.get("user_id")
+                    out.append(f"- {name}（{f.get('user_id')}）")
+            text = "SUCCESS:\n" + "\n".join(out)
+            return text if len(text) <= 9000 else text[:9000] + "\n…（列表过长已截断）"
+        except Exception as e:
+            return f"ERROR: 读取 QQ 聊天列表失败: {e}"
+
+    def list_wechat_chats(self, kind: str = "all", limit: int = 200, with_activity: bool = False):
+        """列出微信群聊和好友（只读）。kind=all/groups/friends，limit=每类最多返回数量，with_activity=附带每个群最新消息时间"""
+        try:
+            from wechat_wechatauto import list_chats
+            return list_chats(kind, limit, with_activity)
+        except Exception as e:
+            return f"ERROR: 微信聊天列表工具不可用: {e}"
+
+    def post_qq_zone(self, content: str, images: list = None,
+                     ugc_right: int = 1, target_uins: list = None):
+        """发表 QQ 空间说说。content=正文，images=本地图片路径/URL/base64 列表，ugc_right=1所有人/4好友/16部分好友/64仅自己/128部分不可见，target_uins=权限QQ号列表"""
+        if not config.napcat_http_url:
+            return "ERROR: NapCat HTTP 地址未配置"
+        content = str(content or "").strip()
+        if not content:
+            return "ERROR: 说说正文不能为空"
+        if len(content) > 2000:
+            content = content[:2000]
+        try:
+            ugc_right = int(ugc_right or 1)
+        except Exception:
+            ugc_right = 1
+        if ugc_right not in (1, 4, 16, 64, 128):
+            return "ERROR: ugc_right 只能是 1/4/16/64/128"
+        raw_images = images or []
+        if isinstance(raw_images, str):
+            raw_images = [raw_images]
+        image_urls = []
+        for p in raw_images:
+            p = str(p or "").strip()
+            if not p:
+                continue
+            if p.startswith(("http://", "https://", "file://", "base64://")):
+                image_urls.append(p)
+            elif os.path.isfile(p):
+                try:
+                    from pathlib import Path
+                    image_urls.append(Path(os.path.abspath(p)).as_uri())
+                except Exception:
+                    image_urls.append(p)
+            else:
+                return f"ERROR: 图片不存在或格式不支持: {p}"
+        params = {"content": content, "ugc_right": ugc_right}
+        if image_urls:
+            params["images"] = image_urls
+        if target_uins:
+            params["target_uins"] = [str(x) for x in target_uins]
+        headers = {}
+        if config.napcat_access_token:
+            headers["Authorization"] = f"Bearer {config.napcat_access_token}"
+        try:
+            r = requests.post(config.napcat_http_url.rstrip("/") + "/send_qzone_msg",
+                              json=params, headers=headers, timeout=30)
+            r.raise_for_status()
+            data = r.json()
+            if data.get("status") not in (None, "ok"):
+                msg = str(data.get("message") or data.get("wording") or data)
+                if "不支持" in msg or "不支持的Api" in msg:
+                    return ("ERROR: 当前 NapCat 版本不支持 QQ空间说说接口 send_qzone_msg；"
+                            "请升级 NapCat.Onebot 到支持该扩展的版本后重试。")
+                return f"ERROR: 发 QQ 空间失败: {msg}"
+            tid = (data.get("data") or {}).get("tid") if isinstance(data.get("data"), dict) else ""
+            try:
+                self.memory.add_short_term("AI", f"（发往 QQ空间说说）{content[:300]}")
+            except Exception:
+                pass
+            return f"SUCCESS: QQ空间说说已发布" + (f"（tid={tid}）" if tid else "")
+        except Exception as e:
+            return f"ERROR: 发 QQ 空间失败: {e}"
+
+    # ==================== QQ 文件发送 ====================
     def send_qq_file(self, target_type: str, target_id: str, file_path: str, message: str = ""):
         """通过 NapCat HTTP API 发送文件到 QQ"""
         file_path = self._expand_path(file_path)
@@ -1648,6 +2082,9 @@ CPU使用率: {cpu_percent}%
         """在页面中执行 JavaScript 脚本，可获取动态数据（安全模式下限制危险操作）"""
         if not hasattr(self, '_current_page'):
             return "ERROR: 未打开任何页面"
+        # 设置里的“浏览器自动化安全模式”关闭时，允许执行完整脚本
+        if safe and not getattr(config, 'browser_safe_mode', True):
+            safe = False
         if safe and not self._is_safe_js(script):
             return "ERROR: 安全模式拒绝执行可能危险的脚本"
         try:
@@ -2096,11 +2533,61 @@ CPU使用率: {cpu_percent}%
             response.raise_for_status()
             result = response.json()
             if result.get('status') == 'ok':
+                try:
+                    self.memory.add_short_term(
+                        "AI", f"（发往 QQ {target_type} {target_id}）{content[:500]}")
+                except Exception:
+                    pass
                 return f"SUCCESS: 消息已发送至 {target_type} {target_id}"
             else:
                 return f"ERROR: 发送失败: {result}"
         except Exception as e:
             return f"ERROR: 发送异常: {str(e)}"
+
+    def send_wechat_message(self, target: str, content: str):
+        """向微信发送消息：target=微信群名或联系人备注（留空=当前会话），content 支持文本及 [IMAGE:路径]/[FILE:路径]"""
+        try:
+            from wechat_wechatauto import send_message
+            result = send_message(target, content)
+            if str(result).startswith("SUCCESS"):
+                try:
+                    self.memory.add_short_term(
+                        "AI", f"（发往 微信 {target or '当前会话'}）{str(content)[:500]}")
+                except Exception:
+                    pass
+            return result
+        except Exception as e:
+            return f"ERROR: 微信发送工具不可用: {e}"
+
+    def send_wechat_file(self, target: str, file_path: str, message: str = ""):
+        """向微信发送本地文件：target=微信群名或联系人备注（留空=当前会话），file_path=本地文件路径，message=可选附言"""
+        try:
+            from wechat_wechatauto import send_file
+            result = send_file(target, file_path, message)
+            if str(result).startswith("SUCCESS"):
+                try:
+                    self.memory.add_short_term(
+                        "AI", f"（发往 微信 {target or '当前会话'} 文件）{file_path} {message[:100]}")
+                except Exception:
+                    pass
+            return result
+        except Exception as e:
+            return f"ERROR: 微信文件发送工具不可用: {e}"
+
+    def send_wechat_image(self, target: str, image_path: str, message: str = ""):
+        """向微信发送本地图片：target=微信群名或联系人备注（留空=当前会话），image_path=本地图片路径，message=可选附言"""
+        try:
+            from wechat_wechatauto import send_image
+            result = send_image(target, image_path, message)
+            if str(result).startswith("SUCCESS"):
+                try:
+                    self.memory.add_short_term(
+                        "AI", f"（发往 微信 {target or '当前会话'} 图片）{image_path} {message[:100]}")
+                except Exception:
+                    pass
+            return result
+        except Exception as e:
+            return f"ERROR: 微信图片发送工具不可用: {e}"
 
     def _parse_message_to_segments(self, message):
         """将包含特殊标记的字符串解析为消息段数组"""
@@ -2546,68 +3033,14 @@ CPU使用率: {cpu_percent}%
 
     def browser_wait_for_human(self, seconds=120, message="请手动完成验证码操作"):
         """
-        暂停自动化流程，弹出窗口等待用户手动操作（如输入验证码、滑块验证等）。
-        用户点击"继续"后恢复执行。默认等待120秒。
+        暂停自动化流程，等待用户手动操作（如输入验证码、滑块验证等）。
+        Web 版无弹窗，改为控制台提示 + 定时等待，用户操作完成后自动继续。
+        默认等待120秒。
         """
-        import threading
-        result = {"done": False}
-
-        def _show_dialog():
-            if self.gui is None:
-                result["done"] = True
-                return
-            try:
-                from PyQt6.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton
-                from PyQt6.QtCore import Qt, QTimer
-                def _show_on_main():
-                    dlg = QDialog()
-                    dlg.setWindowTitle("TGAI - 需要你的协助")
-                    dlg.setFixedSize(420, 220)
-                    dlg.setModal(True)
-                    dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-                    layout = QVBoxLayout(dlg)
-                    layout.setContentsMargins(20, 20, 20, 20)
-                    hint = QLabel(message)
-                    hint.setWordWrap(True)
-                    hint.setStyleSheet("font-size: 13pt;")
-                    layout.addWidget(hint)
-                    sub = QLabel(f"剩余等待时间：{seconds} 秒")
-                    sub.setStyleSheet("color: gray; font-size: 10pt;")
-                    layout.addWidget(sub)
-                    btn = QPushButton("我已搞定，继续执行 ✅")
-                    btn.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; padding: 8px 16px; font-size: 12pt;")
-                    btn.clicked.connect(dlg.accept)
-                    layout.addWidget(btn)
-
-                    def _countdown(remaining):
-                        if remaining <= 0:
-                            dlg.reject()
-                            return
-                        sub.setText(f"剩余等待时间：{remaining} 秒")
-                        QTimer.singleShot(1000, lambda: _countdown(remaining - 1))
-
-                    QTimer.singleShot(1000, lambda: _countdown(seconds))
-                    if dlg.exec() == QDialog.DialogCode.Accepted:
-                        result["done"] = True
-                    else:
-                        result["done"] = True
-
-                if hasattr(self.gui, 'schedule_on_main'):
-                    self.gui.schedule_on_main(_show_on_main)
-                else:
-                    from PyQt6.QtCore import QTimer
-                    QTimer.singleShot(0, _show_on_main)
-            except Exception as e:
-                print(f"[browser_wait_for_human] 弹窗失败: {e}")
-                result["done"] = True
-
-        t = threading.Thread(target=_show_dialog, daemon=True)
-        t.start()
-        timeout = max(seconds + 30, 30)
-        t.join(timeout=timeout)
-        if result["done"]:
-            return "SUCCESS: 用户已完成手动操作，继续执行。"
-        return "INFO: 等待超时，自动继续执行（用户可能未操作）。"
+        print(f"[browser_wait_for_human] 请手动完成以下操作: {message}")
+        print(f"[browser_wait_for_human] 将在 {seconds} 秒后自动继续...")
+        time.sleep(seconds)
+        return "SUCCESS: 已等待用户手动操作完成，继续执行。"
 
     # ==================== 内存优化工具 ====================
     def list_processes(self, top_n: int = 30):
@@ -2675,3 +3108,62 @@ CPU使用率: {cpu_percent}%
         """设置剪贴板内容（配合 Ctrl+V 粘贴到不支持直接输入的字段）"""
         from desktop_automation import set_clipboard
         return set_clipboard(text)
+
+    # ==================== 电商购物助手（京东/淘宝/拼多多） ====================
+    # 依赖 shop_engine（持久化登录态浏览器，首次需在电脑完成一次登录，之后全自动）
+    def _shop(self):
+        from shop_engine import get_shop_engine
+        return get_shop_engine()
+
+    def shop_status(self):
+        """查看京东/淘宝/拼多多的登录状态（谁已登录、谁未登录），购物前先查这个"""
+        return self._shop().status()
+
+    def shop_login_status(self, platform=None):
+        """检查电商平台登录状态。platform 可选: jd/taobao/pdd 或中文名，留空则查全部"""
+        return self._shop().login_status(platform)
+
+    def shop_open_login(self, platform):
+        """在电脑打开某电商平台的登录页（用户用 App 扫码或手机验证码完成登录，仅需一次）
+        platform: jd/taobao/pdd"""
+        return self._shop().open_login(platform)
+
+    def shop_search(self, keyword, platform="auto", max_items=8):
+        """在电商平台搜索商品并返回列表（价格/店铺/链接）。
+        keyword: 商品关键词；platform: jd/taobao/pdd/auto（auto=三平台全搜合并）；max_items: 每平台最多返回条数"""
+        from shop_engine import _norm_platform
+        if str(platform).strip().lower() == "auto":
+            lines = [f"【电商搜索】{keyword}（三平台）"]
+            for p in ("jd", "taobao", "pdd"):
+                r = self._shop().search(keyword, p, max_items)
+                lines.append("---\n" + r)
+            return "\n".join(lines)
+        p = _norm_platform(platform)
+        if p is None:
+            return "ERROR: 无法识别平台，platform 请传 jd/taobao/pdd/auto"
+        return self._shop().search(keyword, p, max_items)
+
+    def shop_compare(self, keyword, max_items=5):
+        """全网比价：在京东/淘宝/拼多多搜索同一关键词，自动汇总并按价格从低到高排序，找出最便宜的平台"""
+        return self._shop().compare(keyword, max_items)
+
+    def shop_add_cart(self, url, count=1, platform=None):
+        """把商品加入购物车（url 传商品链接，自动识别平台；也可显式传 platform）。
+        注意：加入后请调 shop_cart 复核；淘宝/拼多多若有规格选项需在电脑浏览器确认"""
+        return self._shop().add_cart(url, count, platform)
+
+    def shop_cart(self, platform):
+        """查看某平台购物车当前内容。platform: jd/taobao/pdd"""
+        from shop_engine import _norm_platform
+        p = _norm_platform(platform)
+        if p is None:
+            return "ERROR: 无法识别平台，platform 请传 jd/taobao/pdd"
+        return self._shop().cart(p)
+
+    def shop_diag(self, platform):
+        """输出某电商平台的诊断信息（Cookie/页面状态/截图），排查登录或页面结构问题时使用"""
+        from shop_engine import _norm_platform
+        p = _norm_platform(platform)
+        if p is None:
+            return "ERROR: 无法识别平台，platform 请传 jd/taobao/pdd"
+        return self._shop().diag(p)

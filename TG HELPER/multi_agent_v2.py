@@ -80,6 +80,9 @@ class MultiAgentOrchestrator:
                 agent = AIAgent(config, memory, tools)
                 agent.set_personality(persona, self._load_persona_prompt(persona))
                 agent.custom_system_prompt = self._build_planner_system_prompt(persona)
+                # Planner 的提示词自带「最终输出 JSON」契约，不再追加通用协议说明，
+                # 否则 native 模式的“用自然语言回复”会与计划格式冲突。
+                agent.custom_protocol = ""
             else:
                 # Worker / Reviewer 保持默认行为（但会使用各自人格记忆）
                 tools = full_tools
@@ -127,6 +130,10 @@ class MultiAgentOrchestrator:
 - 图像视频分析（分析图片、分析视频、QQ视频接收）.txt
 - 屏幕截图（截图）.txt
 - 物联网智能家居设备控制（查询设备，发送控制设备指令）.txt
+- 购物助手（电商比价、自动加购物车、登录态管理）.txt
+- 图片展示（可以让你展示一个图片到用户的聊天框）.txt
+- 子Agent（启动侦察兵、工兵、探子执行子任务）.txt
+- 提问用户（单选、多选、确认、收集要求）.txt
 
 在这些文件夹中包含了全部可用工具的详细介绍
 
@@ -310,6 +317,12 @@ class MultiAgentOrchestrator:
         return False
 
     def _extract_task_list(self, text: str) -> List[str]:
+        # 兼容 message 直接是数组的情况（两种工具协议下 AI 都可能这样输出）
+        if not isinstance(text, str):
+            try:
+                text = json.dumps(text, ensure_ascii=False)
+            except Exception:
+                text = str(text)
         # 1. 尝试从文本中提取 JSON 对象，拿到 message 数组
         match = re.search(r'\{.*\}', text, re.DOTALL)
         if match:
@@ -368,6 +381,10 @@ class MultiAgentOrchestrator:
 - 图像视频分析（分析图片、分析视频、QQ视频接收）.txt
 - 屏幕截图（截图）.txt
 - 物联网智能家居设备控制（查询设备，发送控制设备指令）.txt
+- 购物助手（电商比价、自动加购物车、登录态管理）.txt
+- 图片展示（可以让你展示一个图片到用户的聊天框）.txt
+- 子Agent（启动侦察兵、工兵、探子执行子任务）.txt
+- 提问用户（单选、多选、确认、收集要求）.txt
 
 在这些文件夹中包含了全部可用工具的详细介绍
 """

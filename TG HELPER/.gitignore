@@ -14,3 +14,16 @@ generate_midi.py
 *.log
 .DS_Store
 TGAI/
+
+# ===== 运行数据 / 生成物 =====
+shop_browser/
+ai_hardware/firmware/build/
+svgtask/
+svg_out/
+wechatauto_logs/
+camera_captures/
+local_image_models/
+plugin_data/
+plugins_config/
+builtin_servers_data/
+*.log

@@ -1,0 +1,28 @@
+# 文件编辑（精确替换、按行读取，像 IDE 一样改代码）
+
+## 适用工具
+
+### edit_file(filepath, old_string, new_string, replace_all=False)
+**精确替换**文件中的一段文本（类似 IDE 的查找替换）。只改目标内容，不碰其他部分，行号漂移免疫。
+
+- `filepath`: 文件路径
+- `old_string`: 要替换的原文（必须存在且**默认要求唯一**；含缩进/换行必须完全一致）
+- `new_string`: 替换后的新文本（可为空=删除该段）
+- `replace_all`: True=替换所有匹配（多次出现时用）
+
+### read_file_lines(filepath, start_line, end_line=None)
+**按行号范围**读取文件内容，用于精确定位要修改的位置（配合 edit_file 使用）。
+- `start_line`: 起始行号（从1开始）
+- `end_line`: 结束行号（含）；不传则读到末尾
+
+## 用法示例
+1. 先定位：`read_file_lines(filepath="config.py", start_line=1, end_line=30)` 查看前30行
+2. 精确替换：
+   - 改一行：`edit_file(filepath="config.py", old_string="port = 8080", new_string="port = 9090")`
+   - 改多行：old_string/new_string 里包含换行
+   - 删除一段：`edit_file(filepath="a.py", old_string="废弃的代码块...", new_string="")`
+
+## 使用建议
+- **改小段用 edit_file，改整个文件用 write_file**。
+- edit_file 找不到原文 / 原文不唯一时，会返回错误并提示：用 read_file_lines 查看实际内容，确保 old_string 完全一致（含缩进/换行），或补充更多上下文，或设置 replace_all=true。
+- 修改后用 read_file_lines 或 read_file 验证结果。
