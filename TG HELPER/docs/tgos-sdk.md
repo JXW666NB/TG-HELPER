@@ -11,7 +11,7 @@ TG HELPER v0.2.6 起随仓库附带 [`tgos-sdk/`](../../tgos-sdk/README.md)：�
 | [`docs/PORTING.md`](../../tgos-sdk/docs/PORTING.md) | 适配新芯片 / 屏幕 / 控制器 / 外设 |
 | [`docs/BUILD.md`](../../tgos-sdk/docs/BUILD.md) | 环境、脚本、构建/刷机、常见问题 |
 | [`docs/APP_DEVELOPMENT.md`](../../tgos-sdk/docs/APP_DEVELOPMENT.md) | Python 应用、资源仲裁、TGOS 设备联网与控制 |
-| [`gateways/N1/README.md`](../../tgos-sdk/gateways/N1/README.md) | 网关 N1（ESP32 经典版 + OLED）固件、配网、网关 API 与 TG Home 联调 |
+| [`gateways/N1/README.md`](../../tgos-sdk/gateways/N1/README.md) | 网关 N1（ESP32 经典版 / S3 / C3 + OLED）固件、配网、网关 API 与 TG Home 联调 |
 
 ## 在 TG HELPER 里
 
@@ -40,6 +40,17 @@ N1 是 TGOS 生态的局域网中枢（经典 ESP32 + SSD1306 128×64，独立 E
 - 电脑只在 TG Home 绑定 N1；台灯 L2 等设备「转交给 N1」后由 N1 负责入网、密钥、在线检测与按名字转发；
 - TG Home → 设备 → 「📡 自动扫描 TGOS 设备」里可绑定网关、转交设备、刷新/移除子设备；
 - AI 仍用 `query_devices` / `control_complex_device(设备名, 指令)`，TGH 自动经 N1 `/gateway/route` 转发。
+
+**TG Home 网关文件夹（N1 及 gateway 类设备）**：
+
+- N1 在 TG Home 设备页/仪表盘显示为**文件夹卡片**（文件夹图标 + 子设备数量）；点击打开**悬浮面板**，平铺展示 N1 下挂设备卡片；
+- 面板内卡片与外面卡片一样可操控：预设按钮（开/关、亮度、抬头…）、底部自定义指令输入框 + 发送（复杂设备走 `/api/web/devices/<name>/control`，布尔设备自定义指令走 `/api/web/iot/tgos/route`）；
+- 外面设备卡片左上角与面板内子设备卡片左上角都有 **≡ 三条杠**：**长按约 0.4 秒**后拖动；
+  - 面板内子设备拖到**面板外**松手 → 交回电脑直接管辖：`POST /api/web/iot/tgos/gateway/release`（N1 `/gateway/remove` → 子设备 `/unbind` → 电脑 join+bind，密钥改由电脑保管；失败会尽量放回网关）；
+  - 外面卡片拖到 **N1 文件夹卡片**上松手 → 交给 N1 管辖：`/api/web/iot/tgos/adopt`；
+  - 非 TGOS 设备（如串口/手动 UDP 设备）拖到 N1 会提示不能交给 N1；拖到别处松手取消；
+  - 拖拽有跟随卡片、N1 高亮、底部提示与结果 toast；丢弃后自动刷新文件夹与外层卡片；
+- N1 离线时网关接口最多等 4 秒，超时用上次缓存/子设备参数显示离线文件夹，避免设备页被 N1 探测卡住十几秒。
 
 N1 的 OLED 已中文化（内嵌 GB2312 12×12 + 16×16 点阵字库，7445 字）：设备页显示真实中文名（如「台灯L2」）、状态「在线/离线」；时钟显示 `周二 12/15`、`已连接`；天气/网络/启动页也为中文。
 

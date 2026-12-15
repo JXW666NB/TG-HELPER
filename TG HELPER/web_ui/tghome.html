@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>TG Home · 智能设备管理</title>
-<link rel="stylesheet" href="tghome.css?v=20261109">
+<link rel="stylesheet" href="tghome.css?v=20261215b">
 </head>
 <body>
 <div class="sidebar">
@@ -178,6 +178,11 @@
     <div class="msg-bar" id="tgosMsg"></div>
   </div>
 </div>
-<script src="tghome.js?v=20261215"></script>
+<div class="overlay gw-overlay" id="ovGwFolder" onclick="if(event.target===this) gwClose()">
+  <div class="gw-panel" id="gwPanel" role="dialog" aria-modal="true" aria-label="网关文件夹"></div>
+</div>
+<div class="gw-drag-tip" id="gwDragTip"></div>
+<div class="toast" id="toast"></div>
+<script src="tghome.js?v=20261215b"></script>
 </body>
 </html>

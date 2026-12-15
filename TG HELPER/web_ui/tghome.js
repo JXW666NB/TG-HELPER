@@ -5,6 +5,7 @@ const PAGE_TITLES={dashboard:'仪表盘',devices:'设备',sensors:'传感器',tr
 const ALL_THEMES=['darkly','cyborg','vapor','solar','superhero','flatly','litera','cosmo','minty','lumen','sandstone','yeti','pulse','united','journal','simplex','cerulean'];
 let DARK_THEMES=['darkly','cyborg','vapor','solar','superhero','dark'];
 let _mqttTimer=null, _devEditName=null, _trigEditName=null, _trigEditEnabled=true;
+let _homeData=null, _gwCache=[];
 
 function escapeHtml(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function escAttr(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -45,20 +46,14 @@ function loadPage(p){
 
 // ═══════════ 仪表盘 ═══════════
 async function loadDashboard(){
-  const [dev,sen,trg,logs]=await Promise.all([
-    api('/api/web/devices'),api('/api/web/sensors'),api('/api/web/triggers'),api('/api/web/iot/logs?limit=8')]);
-  const devs=(dev.success&&dev.data.devices)||[], sens=(sen.success&&sen.data.sensors)||[],
+  const [hd,sen,trg,logs]=await Promise.all([
+    fetchHomeData(),api('/api/web/sensors'),api('/api/web/triggers'),api('/api/web/iot/logs?limit=8')]);
+  const devs=hd.devs||[], sens=(sen.success&&sen.data.sensors)||[],
         trgs=(trg.success&&trg.data.triggers)||[];
   $('stDevices').textContent=devs.length; $('stSensors').textContent=sens.length; $('stTriggers').textContent=trgs.length;
   const logsArr=(logs.success&&logs.data.logs)||[];
   $('stLogs').textContent=logsArr.length;
-  $('dashDevices').innerHTML=devs.length? devs.map(d=>`
-    <div class="mi-card">
-      <div class="mi-ic">${devIcon(d)}</div>
-      <div class="mi-name">${escapeHtml(d.name)}</div>
-      <div class="mi-meta"><span class="tag">${escapeHtml(d.protocol)}</span></div>
-      <div class="mi-ctrl">${devControls(d)}</div>
-    </div>`).join('') : '<div class="empty" style="grid-column:1/-1">暂无设备</div>';
+  renderDashboardDevices(hd);
   $('dashLogs').innerHTML=logsArr.length? logsArr.map(l=>`<div style="font-size:12.5px;color:var(--sub);padding:5px 0;border-bottom:1px dashed var(--border)">
     <span style="color:var(--muted)">${escapeHtml(l.timestamp||'')}</span> ${escapeHtml(l.device_name||l.trigger_name||'')} ${escapeHtml(l.command||l.message||l.result||'')}</div>`).join('')
     :'<div class="empty">暂无日志</div>';
@@ -68,16 +63,22 @@ async function loadDashboard(){
 async function loadDevices(){
   const grid=$('devicesGrid'); if(!grid) return;
   grid.innerHTML='<div class="empty" style="grid-column:1/-1">加载中…</div>';
-  const r=await api('/api/web/devices');
-  const list=(r.success&&r.data.devices)||[];
+  const data=await fetchHomeData();
+  renderDevicesPage(data);
+}
+function renderDevicesPage(data){
+  const grid=$('devicesGrid'); if(!grid) return;
+  const list=(data&&data.devs)||[];
   const sel=$('freeDev');
   if(sel){
     const prev=sel.value;
     sel.innerHTML=list.map(d=>`<option value="${escAttr(d.name)}">${escapeHtml(d.name)}</option>`).join('');
     if(prev && list.some(d=>d.name===prev)) sel.value=prev;
   }
-  if(!list.length){ grid.innerHTML='<div class="empty" style="grid-column:1/-1">暂无设备，点击「➕ 添加设备」开始</div>'; return; }
-  grid.innerHTML=list.map(d=>`<div class="mi-card">
+  const folders=(data&&data.folders)||[], outer=(data&&data.outer)||[];
+  if(!folders.length && !outer.length){ grid.innerHTML='<div class="empty" style="grid-column:1/-1">暂无设备，点击「➕ 添加设备」开始</div>'; return; }
+  grid.innerHTML=folders.map(folderCardHtml).join('') + outer.map(d=>`<div class="mi-card has-drag" data-dev-card="1" data-name="${escAttr(d.name)}" data-protocol="${escAttr(d.protocol||'')}" data-ip="${escAttr((d.params&&d.params.ip)||'')}">
+      ${dragHandleHtml()}
       <div class="mi-ic">${devIcon(d)}</div>
       <div class="mi-name">${escapeHtml(d.name)}</div>
       <div class="mi-meta"><span class="tag">${escapeHtml(d.protocol)}</span><span class="tag ${d.device_type==='bool'?'grn':'red'}">${d.device_type==='bool'?'开关':'预设'}</span></div>
@@ -529,7 +530,6 @@ async function init(){
   loadDashboard();
   loadServers();
 }
-init();
 
 
 // ═══════════ TGOS 设备（自动扫描 / 入网 / 绑定 / 网关 N1 / 控制） ═══════════
@@ -728,3 +728,384 @@ async function tgosUnbind(ip){
   tgosList();
   if(typeof loadDevices==='function') loadDevices();
 }
+
+// ═══════════ 网关文件夹（N1）+ 卡片拖拽（文件夹内 ↔ 电脑直连） ═══════════
+let _gwOpenIp=null, _drag=null, _toastTimer=null;
+const GW_HINT_HTML = '长按卡片左上角 <b>≡</b> 拖动：<b>拖到面板外松手</b> → 交回电脑直接管辖；点击预设按钮或输入自定义指令可直接操控设备。';
+
+function toast(msg, isErr, isOk){
+  const el=$('toast'); if(!el) return;
+  el.textContent=msg||'';
+  el.className='toast show'+(isErr?' err':'')+(isOk?' ok':'');
+  if(_toastTimer) clearTimeout(_toastTimer);
+  _toastTimer=setTimeout(()=>{ el.className='toast'; }, isErr?4200:2200);
+}
+function folderSvg(){
+  return '<svg class="folder-svg" viewBox="0 0 64 52" aria-hidden="true">'
+    + '<path class="f-back" d="M5 10a6 6 0 0 1 6-6h14.2a6 6 0 0 1 4.6 2.2L36.4 13H53a6 6 0 0 1 6 6v2H5z"/>'
+    + '<path class="f-front" d="M5 19a6 6 0 0 1 6-6h42a6 6 0 0 1 6 6v21a6 6 0 0 1-6 6H11a6 6 0 0 1-6-6z"/></svg>';
+}
+function dragHandleHtml(){
+  return '<div class="drag-handle" title="长按拖动"><span></span><span></span><span></span></div>';
+}
+function folderCardHtml(f){
+  const n=(f.children||[]).length;
+  return `<div class="mi-card gw-card" data-gw-card="${escAttr(f.ip)}" onclick="gwOpen('${escAttr(f.ip)}')" title="打开「${escAttr(f.name)}」文件夹">
+    <div class="gw-folder">${folderSvg()}<span class="gw-count">${n}</span></div>
+    <div class="mi-name">${escapeHtml(f.name)}</div>
+    <div class="mi-meta"><span class="tag">gateway</span><span class="tag ${f.online?'grn':'red'}">${f.online?'在线':'离线'}</span><span class="tag">${n} 台设备</span></div>
+    <div class="gw-open-hint">📂 点击打开文件夹</div>
+  </div>`;
+}
+function splitHomeDevices(devs, gateways){
+  const gws=(gateways||[]).filter(g=>g && g.kind==='gateway');
+  const gwMap=new Map(gws.map(g=>[g.ip,g]));
+  const iotByGw=new Map();
+  const outer=[];
+  for(const d of (devs||[])){
+    const p=d.params||{};
+    if(d.protocol==='tgos' && p.via==='gateway' && gwMap.has(p.gateway_ip)){
+      if(!iotByGw.has(p.gateway_ip)) iotByGw.set(p.gateway_ip,[]);
+      iotByGw.get(p.gateway_ip).push(d);
+    } else {
+      outer.push(d);
+    }
+  }
+  const folders=gws.map(gw=>{
+    const raw=Array.isArray(gw.children)?gw.children:[];
+    const iotKids=iotByGw.get(gw.ip)||[];
+    const map=new Map();
+    for(const d of iotKids){
+      map.set(d.name, {...d, online:false, gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, via:'gateway'});
+    }
+    for(const c of raw){
+      if(!c || typeof c!=='object') continue;
+      const nm=String(c.name||c.ip||'').trim();
+      if(!nm) continue;
+      const cur=map.get(nm)||{};
+      map.set(nm, {
+        ...cur,
+        name:nm,
+        kind:c.kind||cur.kind||'device',
+        device_type:cur.device_type||'complex',
+        presets:Array.isArray(cur.presets)?cur.presets:[],
+        protocol:'tgos',
+        params:cur.params||{via:'gateway', gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, name:nm},
+        online: gw.online===true && c.online===true,
+        gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, via:'gateway',
+      });
+    }
+    return {
+      ip:gw.ip, name:gw.name||gw.ip, kind:'gateway', fw:gw.fw||'',
+      online:gw.online===true, children:[...map.values()],
+    };
+  });
+  return {folders, outer};
+}
+function apiT(url, ms, opts={}){
+  return Promise.race([
+    api(url, opts),
+    new Promise(res=>setTimeout(()=>res({success:false, _timeout:true, error:'timeout'}), ms)),
+  ]);
+}
+function synthesizeGateways(devs){
+  const map=new Map();
+  for(const d of (devs||[])){
+    const p=d.params||{};
+    if(d.protocol==='tgos' && p.via==='gateway' && p.gateway_ip){
+      if(!map.has(p.gateway_ip)){
+        map.set(p.gateway_ip, {ip:p.gateway_ip, name:p.gateway_name||p.gateway_ip, kind:'gateway', online:false, fw:'', children:[]});
+      }
+    }
+  }
+  return [...map.values()];
+}
+async function fetchHomeData(){
+  // 网关信息（/tgos/devices 会实探 N1 与子设备）：最多等 4s；
+  // 超时/失败时用上次成功的网关缓存（标记离线）或从子设备网关参数合成，避免 N1 离线时整页卡十几秒。
+  const [dr, gr]=await Promise.all([api('/api/web/devices'), apiT('/api/web/iot/tgos/devices', 4000)]);
+  const devs=(dr.success&&dr.data&&dr.data.devices)||[];
+  let gwList=null;
+  if(gr && gr.success && gr.data && Array.isArray(gr.data.devices)){
+    gwList=gr.data.devices.filter(d=>d && d.kind==='gateway');
+    _gwCache=gwList;
+  } else {
+    gwList=(_gwCache&&_gwCache.length)
+      ? _gwCache.map(g=>({...g, online:false}))
+      : synthesizeGateways(devs);
+  }
+  const split=splitHomeDevices(devs, gwList);
+  const data={devs, gateways:gwList, folders:split.folders, outer:split.outer};
+  _homeData=data;
+  return data;
+}
+function renderDashboardDevices(data){
+  const box=$('dashDevices'); if(!box) return;
+  const folders=(data&&data.folders)||[], outer=(data&&data.outer)||[];
+  if(!folders.length && !outer.length){ box.innerHTML='<div class="empty" style="grid-column:1/-1">暂无设备</div>'; return; }
+  box.innerHTML = folders.map(folderCardHtml).join('') + outer.map(d=>`
+    <div class="mi-card has-drag" data-dev-card="1" data-name="${escAttr(d.name)}" data-protocol="${escAttr(d.protocol||'')}" data-ip="${escAttr((d.params&&d.params.ip)||'')}">
+      ${dragHandleHtml()}
+      <div class="mi-ic">${devIcon(d)}</div>
+      <div class="mi-name">${escapeHtml(d.name)}</div>
+      <div class="mi-meta"><span class="tag">${escapeHtml(d.protocol)}</span></div>
+      <div class="mi-ctrl">${devControls(d)}</div>
+    </div>`).join('');
+}
+async function refreshHomeViews(){
+  const data=await fetchHomeData();
+  renderDevicesPage(data);
+  renderDashboardDevices(data);
+  if(_gwOpenIp) gwRenderPanel();
+  return data;
+}
+
+function gwOpen(ip){
+  _gwOpenIp=ip;
+  const ov=$('ovGwFolder'); if(ov) ov.classList.add('show');
+  gwRenderPanel();
+}
+function gwClose(){
+  const ov=$('ovGwFolder'); if(ov) ov.classList.remove('show');
+  _gwOpenIp=null;
+  if(_drag) dragCancel();
+}
+function gwChildCardHtml(d, f){
+  const online=d.online===true;
+  const presets=Array.isArray(d.presets)?d.presets:[];
+  let ctrl='';
+  if(d.device_type==='bool'){
+    ctrl='<button class="mi-btn on" data-cmd="on" onclick="gwChildControl(this,this.dataset.cmd)">开</button>'
+        +'<button class="mi-btn off" data-cmd="off" onclick="gwChildControl(this,this.dataset.cmd)">关</button>';
+  } else if(presets.length){
+    ctrl=presets.map(p=>`<button class="mi-btn" data-cmd="${escAttr(p.name)}" onclick="gwChildControl(this,this.dataset.cmd)">${escapeHtml(p.name)}</button>`).join('');
+  } else {
+    ctrl='<span style="font-size:11px;color:var(--muted)">无预设，可发自定义指令</span>';
+  }
+  return `<div class="mi-card gw-child has-drag" data-gw-child="1" data-gw-ip="${escAttr(f.ip)}" data-gw-name="${escAttr(f.name)}" data-name="${escAttr(d.name)}" data-type="${escAttr(d.device_type||'complex')}">
+    ${dragHandleHtml()}
+    <div class="mi-ic">${devIcon(d)}</div>
+    <div class="mi-name">${escapeHtml(d.name)}</div>
+    <div class="mi-meta"><span class="tag">tgos</span><span class="tag ${online?'grn':'red'}">${online?'在线':'离线'}</span></div>
+    <div class="mi-ctrl">${ctrl}</div>
+    <div class="gw-cmd-row">
+      <input class="gw-cmd-input" type="text" placeholder="自定义指令，如 brightness=60" onkeydown="gwChildCustomKey(event,this)">
+      <button class="mini-btn" onclick="gwChildCustom(this)">发送</button>
+    </div>
+    <div class="gw-child-msg"></div>
+  </div>`;
+}
+function gwRenderPanel(){
+  const panel=$('gwPanel'); if(!panel) return;
+  const f=_homeData && (_homeData.folders||[]).find(x=>x.ip===_gwOpenIp);
+  if(!f){
+    panel.innerHTML='<div class="gw-head"><div class="gw-head-txt"><div class="gw-title">网关文件夹</div></div><button class="gw-close" title="关闭" onclick="gwClose()">✕</button></div><div class="gw-empty">文件夹信息已变化，请关闭后重新打开</div>';
+    return;
+  }
+  const kids=f.children||[];
+  panel.innerHTML = `
+    <div class="gw-head">
+      <div class="gw-head-ico">${folderSvg()}</div>
+      <div class="gw-head-txt">
+        <div class="gw-title">${escapeHtml(f.name)} <span class="tag ${f.online?'grn':'red'}">${f.online?'网关在线':'网关离线'}</span></div>
+        <div class="gw-sub">${escapeHtml(f.ip||'')}${f.fw?' · '+escapeHtml(f.fw):''} · 文件夹内 ${kids.length} 台设备</div>
+      </div>
+      <button class="gw-close" title="关闭" onclick="gwClose()">✕</button>
+    </div>
+    <div class="gw-hint" id="gwHint">${GW_HINT_HTML}</div>
+    <div class="gw-grid" id="gwGrid">${kids.length ? kids.map(d=>gwChildCardHtml(d,f)).join('') : '<div class="gw-empty">文件夹里暂时没有设备<br><span style="font-size:11.5px">把外面的设备卡片拖到 N1 文件夹卡片上，就能交给 N1 管辖</span></div>'}</div>
+    <div class="gw-foot">N1 负责入网 / 密钥 / 在线检测；电脑按设备名经 N1 转发控制。</div>`;
+}
+async function gwChildControl(btn, cmd){
+  const card=btn.closest('.gw-child'); if(!card) return;
+  const name=card.dataset.name; const msg=card.querySelector('.gw-child-msg');
+  if(msg){ msg.className='gw-child-msg'; msg.textContent='正在发送「'+cmd+'」…'; }
+  const r=await api('/api/web/devices/'+encodeURIComponent(name)+'/control',{method:'POST',body:JSON.stringify({command:cmd})});
+  if(r.success){
+    const t=(r.data&&r.data.result)||'已发送';
+    if(msg){ msg.className='gw-child-msg ok'; msg.textContent=t; }
+  } else {
+    if(msg){ msg.className='gw-child-msg err'; msg.textContent=r.error||'发送失败'; }
+    toast('控制失败：'+(r.error||''), true);
+  }
+  if(typeof loadDashboard==='function') loadDashboard();
+}
+function gwChildCustomKey(e, input){
+  if(e.key==='Enter'){
+    e.preventDefault();
+    const card=input.closest('.gw-child');
+    const btn=card && card.querySelector('.gw-cmd-row .mini-btn');
+    if(btn) gwChildCustom(btn);
+  }
+}
+async function gwChildCustom(btn){
+  const card=btn.closest('.gw-child'); if(!card) return;
+  const input=card.querySelector('.gw-cmd-input');
+  const cmd=(input&&input.value||'').trim();
+  const msg=card.querySelector('.gw-child-msg');
+  if(!cmd){ if(msg){ msg.className='gw-child-msg err'; msg.textContent='请输入自定义指令'; } return; }
+  const name=card.dataset.name, gwIp=card.dataset.gwIp, dtype=card.dataset.type||'complex';
+  if(msg){ msg.className='gw-child-msg'; msg.textContent='正在发送「'+cmd+'」…'; }
+  let r;
+  if(dtype==='bool'){
+    r=await api('/api/web/iot/tgos/route',{method:'POST',body:JSON.stringify({gateway_ip:gwIp,name,cmd})});
+    if(r.success){ if(msg){ msg.className='gw-child-msg ok'; msg.textContent='已发送：'+cmd; } }
+    else { if(msg){ msg.className='gw-child-msg err'; msg.textContent=r.error||'发送失败'; } }
+  } else {
+    r=await api('/api/web/devices/'+encodeURIComponent(name)+'/control',{method:'POST',body:JSON.stringify({command:cmd})});
+    if(r.success){ if(msg){ msg.className='gw-child-msg ok'; msg.textContent=(r.data&&r.data.result)||'已发送'; } }
+    else { if(msg){ msg.className='gw-child-msg err'; msg.textContent=r.error||'发送失败'; } }
+  }
+  if(r && r.success){ if(input) input.value=''; if(typeof loadDashboard==='function') loadDashboard(); }
+  else { toast('发送失败：'+((r&&r.error)||''), true); }
+}
+async function gwAdoptDevice(gwIp, name, protocol, ip){
+  if(protocol!=='tgos'){ toast('「'+name+'」不是 TGOS 设备，不能交给 N1 管理', true); return; }
+  if(!ip){ toast('设备「'+name+'」缺少 IP，无法交给 N1', true); return; }
+  toast('正在把「'+name+'」交给 N1 管理…');
+  const r=await api('/api/web/iot/tgos/adopt',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, ip})});
+  if(!r.success){ toast('交给 N1 失败：'+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
+  await refreshHomeViews();
+  const gw=(_homeData&&_homeData.folders||[]).find(f=>f.ip===gwIp);
+  toast('✅ 「'+name+'」已交给 '+(gw?gw.name:gwIp)+' 管辖', false, true);
+}
+async function gwReleaseChild(gwIp, name){
+  toast('正在把「'+name+'」交回电脑直接管辖…');
+  const r=await api('/api/web/iot/tgos/gateway/release',{method:'POST',body:JSON.stringify({gateway_ip:gwIp,name})});
+  if(!r.success){ toast('交回电脑失败：'+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
+  await refreshHomeViews();
+  toast('✅ 「'+name+'」已交回电脑直接管辖，可在外面卡片继续控制', false, true);
+}
+
+// ── 长按 ≡ 拖拽 ──
+const LONG_PRESS_MS=420, DRAG_CANCEL_PX=10;
+function dragCleanup(){
+  const d=_drag; if(!d) return;
+  if(d.timer) clearTimeout(d.timer);
+  try{ if(d.handle && d.handle.releasePointerCapture) d.handle.releasePointerCapture(d.pointerId); }catch(_e){}
+  if(d.ghost) d.ghost.remove();
+  if(d.card) d.card.classList.remove('dragging');
+  document.querySelectorAll('[data-gw-card].drop-hover').forEach(x=>x.classList.remove('drop-hover'));
+  const panel=$('gwPanel'); if(panel) panel.classList.remove('gw-drag-out');
+  const tip=$('gwDragTip'); if(tip){ tip.classList.remove('show'); tip.textContent=''; }
+  const hint=$('gwHint'); if(hint){ hint.classList.remove('gw-hint-out'); hint.innerHTML=GW_HINT_HTML; }
+  document.body.classList.remove('gw-dragging');
+  document.removeEventListener('pointermove', onDragMove);
+  document.removeEventListener('pointerup', onDragEnd);
+  document.removeEventListener('pointercancel', onDragEnd);
+  _drag=null;
+}
+function dragCancel(){ dragCleanup(); }
+function dragUpdateChildVisual(d, x, y){
+  const panel=$('gwPanel'); const hint=$('gwHint');
+  if(!panel) return;
+  const r=panel.getBoundingClientRect();
+  const outside = x < r.left || x > r.right || y < r.top || y > r.bottom;
+  d.outside=outside;
+  panel.classList.toggle('gw-drag-out', outside);
+  if(hint){
+    hint.classList.toggle('gw-hint-out', outside);
+    hint.innerHTML = outside
+      ? '松手 → <b>交回电脑直接管辖</b>（移出「'+escapeHtml(d.card.dataset.gwName||'N1')+'」文件夹）'
+      : '拖到<b>面板外</b>松手 → 交回电脑直接管辖；面板内松手 = 取消';
+  }
+  if(d.ghost) d.ghost.classList.toggle('gw-ghost-release', outside);
+}
+function dragStart(){
+  const d=_drag; if(!d || d.active) return;
+  d.active=true;
+  if(d.kind==='child' && _gwOpenIp!==d.gwIp){ dragCleanup(); return; }
+  d.card.classList.add('dragging');
+  const ghost=d.card.cloneNode(true);
+  ghost.classList.remove('dragging');
+  ghost.classList.add('drag-ghost');
+  ghost.style.width=d.w+'px';
+  ghost.style.left=(d.startX-d.offX)+'px';
+  ghost.style.top=(d.startY-d.offY)+'px';
+  ghost.querySelectorAll('.gw-cmd-input').forEach(inp=>inp.disabled=true);
+  document.body.appendChild(ghost);
+  d.ghost=ghost;
+  document.body.classList.add('gw-dragging');
+  if(d.kind==='outer'){
+    const tip=$('gwDragTip');
+    if(tip){ tip.textContent='拖到 N1 文件夹卡片上松手 → 交给 N1 管辖（拖到别处取消）'; tip.classList.add('show'); }
+  } else {
+    dragUpdateChildVisual(d, d.startX, d.startY);
+  }
+}
+function onDragMove(e){
+  const d=_drag; if(!d || e.pointerId!==d.pointerId) return;
+  if(!d.active){
+    if(Math.hypot(e.clientX-d.startX, e.clientY-d.startY) > DRAG_CANCEL_PX){ dragCleanup(); }
+    return;
+  }
+  e.preventDefault();
+  if(d.ghost){
+    d.ghost.style.left=(e.clientX-d.offX)+'px';
+    d.ghost.style.top=(e.clientY-d.offY)+'px';
+  }
+  if(d.kind==='child'){
+    dragUpdateChildVisual(d, e.clientX, e.clientY);
+  } else {
+    const el=document.elementFromPoint(e.clientX, e.clientY);
+    const gw=el && el.closest ? el.closest('[data-gw-card]') : null;
+    const ip=gw?gw.dataset.gwCard:'';
+    if(d.targetGw!==ip){
+      document.querySelectorAll('[data-gw-card].drop-hover').forEach(x=>x.classList.remove('drop-hover'));
+      if(gw) gw.classList.add('drop-hover');
+      d.targetGw=ip;
+    }
+    if(d.ghost) d.ghost.classList.toggle('gw-ghost-release', !!ip);
+  }
+}
+function onDragEnd(e){
+  const d=_drag; if(!d) return;
+  if(e.pointerId!==undefined && e.pointerId!==d.pointerId) return;
+  if(!d.active){ dragCleanup(); return; }
+  e.preventDefault();
+  let action=null;
+  if(d.kind==='child'){
+    let outside=d.outside;
+    const panel=$('gwPanel');
+    if(panel){
+      const r=panel.getBoundingClientRect();
+      outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    }
+    if(outside) action={type:'release', gwIp:d.gwIp, name:d.name};
+  } else {
+    const el=document.elementFromPoint(e.clientX, e.clientY);
+    const gw=el && el.closest ? el.closest('[data-gw-card]') : null;
+    if(gw) action={type:'adopt', gwIp:gw.dataset.gwCard, name:d.name, protocol:d.protocol, ip:d.ip};
+  }
+  dragCleanup();
+  if(action && action.type==='release') gwReleaseChild(action.gwIp, action.name);
+  else if(action && action.type==='adopt') gwAdoptDevice(action.gwIp, action.name, action.protocol, action.ip);
+}
+function onHandleDown(e){
+  const h=e.target && e.target.closest ? e.target.closest('.drag-handle') : null;
+  if(!h || _drag) return;
+  if(e.pointerType==='mouse' && e.button!==0) return;
+  const card=h.closest('.mi-card'); if(!card) return;
+  const isChild=card.dataset.gwChild==='1';
+  const isOuter=card.dataset.devCard==='1';
+  if(!isChild && !isOuter) return;
+  const rect=card.getBoundingClientRect();
+  _drag={
+    handle:h, card, kind:isChild?'child':'outer', pointerId:e.pointerId,
+    startX:e.clientX, startY:e.clientY, offX:e.clientX-rect.left, offY:e.clientY-rect.top, w:rect.width,
+    active:false, timer:null, ghost:null, outside:false, targetGw:null,
+    gwIp:card.dataset.gwIp||'', name:card.dataset.name||'',
+    protocol:card.dataset.protocol||'', ip:card.dataset.ip||'',
+  };
+  _drag.timer=setTimeout(dragStart, LONG_PRESS_MS);
+  e.preventDefault();
+  document.addEventListener('pointermove', onDragMove, {passive:false});
+  document.addEventListener('pointerup', onDragEnd);
+  document.addEventListener('pointercancel', onDragEnd);
+  try{ h.setPointerCapture(e.pointerId); }catch(_e){}
+}
+document.addEventListener('pointerdown', onHandleDown);
+document.addEventListener('contextmenu', e=>{ if(e.target && e.target.closest && e.target.closest('.drag-handle')) e.preventDefault(); });
+document.addEventListener('keydown', e=>{ if(e.key==='Escape' && _gwOpenIp) gwClose(); });
+
+init();

@@ -758,3 +758,64 @@ def gateway_remove(gateway_ip, name):
     except Exception:
         pass
     return True, r
+
+
+def gateway_release(gateway_ip, name):
+    """把网关子设备移回电脑直接管辖（TG Home 文件夹拖出）：
+
+    顺序必须是「先让网关移除、再让电脑绑定」：
+      1) N1 /gateway/remove：N1 会让子设备 /unbind 并从注册表摘掉（子设备恢复广播）
+      2) 电脑 join + bind 子设备：密钥改由电脑保管，写入 ~/.tgh_tgos.json
+    若电脑绑定失败，尽量让网关重新接管（rollback），避免设备悬空。
+    返回 (ok, dict 或错误字符串)。"""
+    ch = gateway_devices(gateway_ip)
+    if ch is None:
+        return False, "网关未响应: %s" % gateway_ip
+    child = None
+    for c in ch:
+        if isinstance(c, dict) and str(c.get("name") or "") == name:
+            child = c
+            break
+    if child is None:
+        return False, "网关 %s 下没有设备「%s」" % (gateway_ip, name)
+    child_ip = str(child.get("ip") or "").strip()
+    if not child_ip:
+        return False, "子设备「%s」缺少 IP，无法改为电脑直连" % name
+
+    # 1) 网关摘除（N1 会调子设备 /unbind）
+    try:
+        r = _http("POST", "http://%s/gateway/remove" % gateway_ip,
+                  {"name": name}, timeout=8)
+    except Exception as exc:
+        return False, "网关未响应: %s" % str(exc)[:100]
+    if not isinstance(r, dict) or not r.get("ok"):
+        return False, "网关移除失败: %s" % str(r)[:160]
+
+    # 2) 电脑直接绑定（给子设备一点 /unbind 后的恢复时间；join 失败仍尝试 bind）
+    time.sleep(0.35)
+    joined = join(child_ip, timeout=2.0)
+    if joined is None:
+        joined = join(child_ip, timeout=2.0)
+    ok, res = bind(child_ip)
+    if not ok:
+        # 回滚：让网关重新接管；若回滚失败，设备处于未绑定状态，可重新扫描绑定
+        try:
+            ra_ok, _ra = gateway_adopt(gateway_ip, child_ip)
+        except Exception:
+            ra_ok = False
+        if ra_ok:
+            return False, "电脑绑定失败（%s），已放回网关 %s" % (str(res)[:80], gateway_ip)
+        return False, ("已从网关移出，但电脑绑定失败（%s）；设备现在未绑定，"
+                       "请到「设备 → 添加设备 → 自动扫描」重新绑定") % str(res)[:80]
+
+    try:
+        sync_home()
+    except Exception:
+        pass
+    return True, {
+        "gateway_ip": gateway_ip,
+        "name": name,
+        "ip": child_ip,
+        "home_name": (res.get("name") if isinstance(res, dict) else "") or name,
+        "joined": bool(joined),
+    }

@@ -1121,6 +1121,21 @@ def tgos_gateway_remove():
     return make_response(True, data=result)
 
 
+@app.route("/api/web/iot/tgos/gateway/release", methods=["POST"])
+def tgos_gateway_release():
+    """把网关子设备交回电脑直接管辖（TG Home 文件夹面板里拖出设备卡片）。"""
+    import tgos_hub
+    body = request.get_json(silent=True) or {}
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not gateway_ip or not name:
+        return make_response(False, error="缺少 gateway_ip 或 name")
+    ok, result = tgos_hub.gateway_release(gateway_ip, name)
+    if not ok:
+        return make_response(False, error=str(result))
+    return make_response(True, data=result)
+
+
 @app.route("/api/web/iot/tgos/route", methods=["POST"])
 def tgos_route():
     """按「网关 + 设备名 + 指令」控制子设备（PC/AI 不需要子设备 IP）。"""
@@ -3466,4 +3481,3 @@ if __name__ == "__main__":
         srv.shutdown()
     else:
         launch_web_ui(args.host, args.port)
-
