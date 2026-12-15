@@ -52,7 +52,7 @@ static const char *TAG = "n1";
 #define BIND_PORT     1225
 #define N1_NAME       "网关N1"
 #define N1_KIND       "gateway"
-#define N1_FW         "N1-0.3.1"
+#define N1_FW         "N1-0.4.0"
 
 #define MAX_CHILDREN   8
 #define CHILD_NAME     32
@@ -64,9 +64,17 @@ static const char *TAG = "n1";
 #define PAIR_WINDOW_MS      120000
 #define ACCEPT_WINDOW_MS    60000
 
-/* panel pins: classic ESP32 devkit defaults (SDA 21 / SCL 22) */
+/* Panel pins:
+ *  - classic ESP32 devkit: fixed SDA=21 / SCL=22
+ *  - ESP32-C3 / ESP32-S3 Super Mini: -1 => n1_ui auto-detects common I2C pin pairs
+ *    (GPIO8/9 first, then 5/6, 6/7, 4/5, ...); wire the OLED to any detected pair. */
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3)
+#define OLED_SDA (-1)
+#define OLED_SCL (-1)
+#else
 #define OLED_SDA 21
 #define OLED_SCL 22
+#endif
 #define OLED_ADDR 0x3C
 
 /* ------------------------------------------------------------------ 状态 */

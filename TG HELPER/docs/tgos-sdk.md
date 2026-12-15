@@ -43,4 +43,6 @@ N1 是 TGOS 生态的局域网中枢（经典 ESP32 + SSD1306 128×64，独立 E
 
 N1 的 OLED 已中文化（内嵌 GB2312 12×12 + 16×16 点阵字库，7445 字）：设备页显示真实中文名（如「台灯L2」）、状态「在线/离线」；时钟显示 `周二 12/15`、`已连接`；天气/网络/启动页也为中文。
 
+N1-0.4.0 起同一套源码支持 **ESP32 经典版 / ESP32-S3 Super Mini / ESP32-C3 Super Mini**：S3 版已实机验证（8MB Flash，原生 USB，OLED I2C 引脚自动探测）；C3 版编译通过、尚无 C3 板实机验证；经典版保持 SDA21/SCL22。换板流程、烧录偏移与分区见 N1 README。
+
 固件、接线与配网见 [`tgos-sdk/gateways/N1/README.md`](../../tgos-sdk/gateways/N1/README.md)。

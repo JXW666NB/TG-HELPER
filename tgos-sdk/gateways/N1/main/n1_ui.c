@@ -832,10 +832,35 @@ static int page_duration_ms(int page)
     }
 }
 
+/* OLED I2C pin candidates for the small Super Mini boards (ordered by preference).
+ * Classic ESP32 keeps the fixed SDA=21 / SCL=22 wiring from n1_main.c. */
+static const int k_oled_pairs[][2] = {
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+    {8, 9}, {5, 6}, {6, 7}, {4, 5}, {3, 4}, {2, 3}, {1, 2}, {0, 1}, {10, 9}, {10, 8}, {20, 21},
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+    {8, 9}, {5, 6}, {6, 7}, {4, 5}, {3, 4}, {2, 3}, {1, 2}, {0, 1}, {10, 9}, {11, 12},
+    {13, 14}, {15, 16}, {17, 18}, {21, 18},
+#else
+    {21, 22},
+#endif
+};
+
 static void n1_ui_task(void *arg)
 {
     (void)arg;
-    if (!ssd1306_init(s_sda, s_scl, s_addr)) {
+    bool oled_ok;
+    int used_sda = s_sda;
+    int used_scl = s_scl;
+    if (s_sda < 0 || s_scl < 0) {
+        int pair_count = (int)(sizeof(k_oled_pairs) / sizeof(k_oled_pairs[0]));
+        oled_ok = ssd1306_init_auto(k_oled_pairs, pair_count, s_addr, &used_sda, &used_scl);
+        if (oled_ok) {
+            ESP_LOGI(TAG, "OLED auto-detected on SDA=%d SCL=%d", used_sda, used_scl);
+        }
+    } else {
+        oled_ok = ssd1306_init(s_sda, s_scl, s_addr);
+    }
+    if (!oled_ok) {
         ESP_LOGW(TAG, "no OLED, gateway still running");
         vTaskDelete(NULL);
         return;
