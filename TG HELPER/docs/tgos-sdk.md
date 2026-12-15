@@ -41,4 +41,6 @@ N1 是 TGOS 生态的局域网中枢（经典 ESP32 + SSD1306 128×64，独立 E
 - TG Home → 设备 → 「📡 自动扫描 TGOS 设备」里可绑定网关、转交设备、刷新/移除子设备；
 - AI 仍用 `query_devices` / `control_complex_device(设备名, 指令)`，TGH 自动经 N1 `/gateway/route` 转发。
 
+N1 的 OLED 已中文化（内嵌 GB2312 12×12 + 16×16 点阵字库，7445 字）：设备页显示真实中文名（如「台灯L2」）、状态「在线/离线」；时钟显示 `周二 12/15`、`已连接`；天气/网络/启动页也为中文。
+
 固件、接线与配网见 [`tgos-sdk/gateways/N1/README.md`](../../tgos-sdk/gateways/N1/README.md)。

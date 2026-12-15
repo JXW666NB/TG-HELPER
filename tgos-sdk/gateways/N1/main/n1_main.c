@@ -52,7 +52,7 @@ static const char *TAG = "n1";
 #define BIND_PORT     1225
 #define N1_NAME       "网关N1"
 #define N1_KIND       "gateway"
-#define N1_FW         "N1-0.2.0"
+#define N1_FW         "N1-0.3.0"
 
 #define MAX_CHILDREN   8
 #define CHILD_NAME     32

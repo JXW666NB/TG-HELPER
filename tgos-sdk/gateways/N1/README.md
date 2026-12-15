@@ -1,4 +1,4 @@
-# TG 智能网关 N1（ESP32 经典版 + SSD1306 128×64，固件 N1-0.2.0）
+# TG 智能网关 N1（ESP32 经典版 + SSD1306 128×64，固件 N1-0.3.0）
 
 N1 是 TGOS 生态里的 **局域网设备中枢 / 网关**：电脑（TG Helper）只绑定 N1 一台设备；台灯 L2 等 TGOS 设备由 N1 负责发现、入网（join/bind）、密钥保管、在线检测与按名字转发控制。PC 不保存子设备 IP、端口或密钥。
 
@@ -20,21 +20,26 @@ N1 是 TGOS 生态里的 **局域网设备中枢 / 网关**：电脑（TG Helper
   - **没有接 OLED 也能工作**：串口打印 `no OLED, gateway still running`，网关/HTTP/UDP 功能照常
 - 串口：CH340（例如 `COM17`，115200 8N1）；`build` 后按 `build/flash_args` 烧录
 
-### OLED UI（`main/n1_ui.c`，`N1-0.2.0` 起）
+### OLED UI（`main/n1_ui.c`，`N1-0.3.0` 中文版）
 
-128×64 单色屏没有图形库，全部用像素/线段/圆角/七段数字等小图元自绘，带开机动画与左右滑动转场：
+128×64 单色屏没有图形库，全部用像素/线段/圆角/七段数字等小图元自绘，带开机动画与左右滑动转场。**界面中文化 + 内嵌 GB2312 点阵字库**：
+
+- 字库：`main/tg_font_cn12.h`（12×12，中文正文/设备名/状态）+ `main/tg_font_cn16.h`（16×16，页面标题/启动副标题/星期/空态主文案）
+  - **GB2312 全字库 7445 字**（6763 汉字 + 682 符号），UTF-8 文本按码点查表；ASCII/数字/时间仍用 5×7 点阵 + 七段大数字
+  - 生成脚本：`tools/gen_cn_fonts.py`（从 Windows `simhei.ttf` 栅格化 + 居中 + 二值化；如需换成思源黑体等 OFL 字体，改脚本里的 `FONT_PATH` 重新生成即可）
+  - GB2312 覆盖不到的极少数生僻字 / emoji 会显示 `?`；设备名为空时回退为 `LAMP #1` 这类 `KIND #N`
 
 | 页面 | 内容 |
 |---|---|
-| **启动画面** | `TGOS` 大字 + `N1` 徽标 + `IOT GATEWAY` + 进度条（约 2.2 秒） |
-| **时钟** | 大号七段数字 `HH:MM`（冒号闪烁）、`TUE 12/15` 星期/日期、底部设备数 + `TG HOME` 绑定状态；顶部「TGOS N1」徽标 + 主页/信号图标 + 页指示点 |
-| **天气** | 大号温度（`-1°C` / `12°C`）、天气状况（`OVERCAST`）、`HUM 35%`、`WIND 8KM/H`；数据来自 `wttr.in`（10 分钟刷新，失败显示 `NO WEATHER DATA` 并 60 秒重试） |
-| **设备** | 子设备卡片（在线实心点 / 离线空心点、`LAMP #1` 或 ASCII 设备名、`ONLINE/OFFLINE`）；超过 4 台显示 `+N MORE`；空态提示去 TG Home 配对/接管 |
-| **网络** | SSID、IP、RSSI（dBm + 信号条）、`GATEWAY LINKED/UNBOUND` |
+| **启动画面** | `TGOS` 大字 + `N1` 徽标 + `智能网关` + 进度条（约 2.2 秒） |
+| **时钟** | 大号七段数字 `HH:MM`（冒号闪烁）、`周二 12/15`（16×16 星期 + 日期）、底部 `1 台设备` + `已连接/未绑定` + 家/设备图标；顶部「TGOS N1」徽标 + 信号图标 + 页指示点 |
+| **天气** | 大号温度（`-1°C` / `12°C`）、中文天气状况（`阴/多云/晴/小雨/中雨/大雨/阵雨/小雪/大雪/雷阵雨/雾/霾/大风`，未识别时回退英文）、`湿度 35%`、`风速 8KM/H`；数据来自 `wttr.in`（10 分钟刷新，失败显示 `暂无天气 / 联网后自动获取` 并 60 秒重试） |
+| **设备** | 中文设备名（如 `台灯L2`、`客厅灯`）卡片：在线实心点 / 离线空心点、`在线/离线`；最多显示 3 张卡片，右上角 `在线数/总数` 显示总台数；空态显示 `暂无设备` + `在 TG Home 中添加`（未绑定时为 `请先配对 N1`） |
+| **网络** | `WiFi` SSID、`IP`、`信号`（dBm + 信号条）、`网关 已连接/未绑定` |
 
 自动轮播：时钟 7s → 天气 5s → 设备 5s → 网络 5s → 时钟；仅当画面像素变化时才刷 I²C，转场为 8 帧滑动（约 200ms）。
 时钟使用 SNTP（`ntp.aliyun.com` / `cn.pool.ntp.org`，时区 `CST-8`）；OLED 亮度对比度沿用 SSD1306 初始化值。
-预览图见 [`ui-preview.png`](ui-preview.png)（与固件 `n1_ui.c` 相同的布局/字体/图元绘制）。
+预览图见 [`ui-preview.png`](ui-preview.png)（与固件 `n1_ui.c` 相同的布局/字体/图元绘制；实际屏幕为实时数据）。
 
 ## 3. 构建与烧录（已验证）
 
@@ -61,7 +66,8 @@ $pyidf = "$tools\python_env\idf5.5_py3.12_env\Scripts\python.exe"
     0x10000 build\tgos_n1.bin
 ```
 
-分区（`CONFIG_PARTITION_TABLE_SINGLE_APP`）：nvs `0x9000`(24K)、phy_init `0xf000`、factory app `0x10000`(1M)。
+**分区（`partitions.csv`，自定义 3 MB app）**：nvs `0x9000`(24K)、phy_init `0xf000`(4K)、factory app `0x10000`(**3 MB**)。
+N1-0.3.0 起中文字库使 app 约 1.3 MB，原来的 1 MB 单 app 分区放不下：**从旧固件升级时必须先烧一次 `0x8000` 的分区表**（NVS `0x9000` 不受影响，Wi-Fi/绑定/子设备保留），再刷 `0x10000` app；之后只刷 app 即可。`sdkconfig.defaults` 已配置 `CONFIG_PARTITION_TABLE_CUSTOM=y` + `partitions.csv`。
 
 ## 4. 配网（Wi-Fi 凭据写 NVS）
 
@@ -111,8 +117,9 @@ $lines | Set-Content -LiteralPath $csv -Encoding ascii
 ## 7. 已知限制 / 待办
 
 - **OLED 未接/接线不符时**：只打印 `ssd1306: panel does not answer at 0x3C`，网关仍工作；若面板地址不是 0x3C 或接线不是 21/22，改 `n1_main.c` 的 `OLED_SDA/OLED_SCL/OLED_ADDR` 重新编译。
+- **字库**：GB2312 7445 字（常用字 + 符号）；极少数生僻字/emoji 显示 `?`。当前点阵从 Windows `simhei.ttf` 生成；若用于公开发布且担心字体授权，可用 `tools/gen_cn_fonts.py` 换成思源黑体等 OFL 字体重新生成（脚本仅改 `FONT_PATH` 即可），或直接替换两个 `tg_font_cn*.h`。
 - **配网**：没有 AP 配网，改 Wi-Fi 需重新生成 NVS 并写 `0x9000`。
 - **天气**：`wttr.in` 按公网 IP 自动定位，可能和实际城市有偏差；如需固定城市/换数据源，可在 `weather_task()` 里把 URL 改成 `/?format=...` 并加城市参数。天气依赖 N1 能访问外网（DNS + HTTP 80）。
+- **设备页**：最多显示 3 张子设备卡片，右上角 `在线数/总数` 给出总台数；超过 3 台其余不在屏上逐条列出（TG Home 有完整列表）。
 - **子设备上限**：8 台；子设备必须是实现了 TGOS `/id` `/cmd` `/state` `/bind` `/unbind` + UDP 9999 的设备（台灯 L2 已实测）。
-- **子设备名称**：OLED 字体仅 ASCII；中文设备名在设备页显示为 `LAMP #1`/`KIND #N`（TG Home 仍显示原名）。
 - NVS 中保存的 Wi-Fi/绑定/子设备在重刷 app 时保留；整片擦除后需重新配网、重新绑定 N1 与转交子设备。
