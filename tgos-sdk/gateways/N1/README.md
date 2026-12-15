@@ -173,13 +173,13 @@ $lines | Set-Content -LiteralPath $csv -Encoding ascii
 - **设备页**：最多显示 3 张子设备卡片，右上角 `在线数/总数` 给出总台数；超过 3 台其余不在屏上逐条列出（TG Home 有完整列表）。
 - **TGOS 子设备上限**：8 台；子设备必须是实现了 TGOS `/id` `/cmd` `/state` `/bind` `/unbind` + UDP 9999 的设备（台灯 L2 已实测）。**通用 JSON 设备**另占 8 个槽位（NVS `jd0..jd7`），单台配置 ≤1023 字节（`notes`/`icon` 不迁入，留在 TGH 备份）。
 - **OLED 设备页（0.5.2）**：同时列出 TGOS 子设备与通用 JSON 设备——TGOS 行显示 `● 在线/○ 离线`，JSON 行显示 `■ 串口/UDP/TCP/MQTT`（不探测在线，右侧标传输协议）；页头显示总台数（`2 台`），时钟页「N 台设备」也含 JSON 设备；屏幕只画前 3 行（`N1_UI_MAX_CHILDREN=4` 快照，超过 3 台看 TG Home）。
-- **JSON 设备执行边界**：UDP/TCP 由 N1 直接发（已用临时 UDP/TCP 设备实测：接收端源地址 `192.168.137.182`）；serial/MQTT 由 N1 回调 TGH 代发，因此 **TGH 必须运行且能访问**（N1→`pc_url` 5001；`bridge_api_key` 配置后校验）；DJI 串口 COM14 不在电脑时返回真实 `serial failed on COM14` 错误。MQTT 回调路径代码已接但本机无 MQTT 设备/broker 未实测直连。
+- **JSON 设备执行边界**：UDP/TCP 由 N1 直接发（已用临时 UDP/TCP 设备实测：接收端源地址 `192.168.137.182`）；serial/MQTT 由 N1 回调 TGH 代发，因此 **TGH 必须运行且能访问**（N1→`pc_url` 5001；`bridge_api_key` 配置后校验）；串口设备（如 COM14）不在电脑时返回真实 `serial failed on COM14` 错误；当前大疆TT 为 **UDP 192.168.137.249:8888**，由 N1 直接发（实测 `via:n1, protocol:udp, sent:7/8`）。MQTT 回调路径代码已接但本机无 MQTT 设备/broker 未实测直连。
 - **天线/热点**：N1 连不上热点时先查 N1 串口是否 `auth -> init` 循环；确认热点 SSID/密码与 NVS 一致后，重点检查 OLED/外壳是否遮挡板载天线（见 2.1）。热点重启后 IP 可能变化，0.5.1 已做 N1 子设备与 TGH 绑定记录自动跟随，但仍建议尽量固定热点/减少重启。
 - NVS 中保存的 Wi-Fi/绑定/子设备在重刷 app 时保留；整片擦除后需重新配网、重新绑定 N1 与转交子设备。
 
 ## 8. 版本记录
 
-- **N1-0.5.2**：OLED 设备页加入通用 JSON 设备（实心方块 + 协议名，不探测在线）；页头改为总台数；时钟页设备数含 JSON；三目标编译通过，S3 实机（OLED 显示 台灯L2 在线 + 大疆TT 串口）。
+- **N1-0.5.2**：OLED 设备页加入通用 JSON 设备（实心方块 + 协议名，不探测在线）；页头改为总台数；时钟页设备数含 JSON；三目标编译通过，S3 实机（OLED 显示 台灯L2 在线 + 大疆TT UDP）。
 - **N1-0.5.1**：通用 JSON 设备表（`/gateway/register`、`/gateway/devices` 带 `generic` profile、`/gateway/remove` 返回原 JSON、`/gateway/route` 按协议分发）；UDP/TCP 由 N1 直发，serial/MQTT 回调电脑 `/api/internal/gateway/execute`；`/gateway/devices` 不再阻塞探测；子设备公告按 `key_id` 自动跟随 DHCP 新 IP；S3 实机 + 经典 ESP32/C3 编译通过；TGH 真迁移/回迁、UDP/TCP 实收、DJI 串口回调错误链路实测。
 - **N1-0.5.0**：加入通用 JSON 设备表/注册/路由与 PC 回调（过渡版本；0.5.1 修复离线子设备拖慢 `/gateway/devices` 与 DHCP 换 IP 跟随）。
 - **N1-0.4.0**：三目标支持（ESP32 / ESP32-S3 / ESP32-C3）；C3/S3 OLED I2C 引脚自动探测（`ssd1306_init_auto`）；`sdkconfig.defaults.<target>`；S3 实机验证（8MB，COM18），C3 编译验证；TGH 迁移台灯流程实测。
