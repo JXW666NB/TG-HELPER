@@ -5,7 +5,7 @@ const PAGE_TITLES={dashboard:'仪表盘',devices:'设备',sensors:'传感器',tr
 const ALL_THEMES=['darkly','cyborg','vapor','solar','superhero','flatly','litera','cosmo','minty','lumen','sandstone','yeti','pulse','united','journal','simplex','cerulean'];
 let DARK_THEMES=['darkly','cyborg','vapor','solar','superhero','dark'];
 let _mqttTimer=null, _devEditName=null, _trigEditName=null, _trigEditEnabled=true;
-let _homeData=null, _gwCache=[];
+let _homeData=null, _gwCache=[], _gwGroupsCache={};
 
 function escapeHtml(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function escAttr(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -731,7 +731,7 @@ async function tgosUnbind(ip){
 
 // ═══════════ 网关文件夹（N1）+ 卡片拖拽（文件夹内 ↔ 电脑直连） ═══════════
 let _gwOpenIp=null, _drag=null, _toastTimer=null;
-const GW_HINT_HTML = '长按卡片左上角 <b>≡</b> 拖动：<b>拖到面板外松手</b> → 交回电脑直接管辖；点击预设按钮或输入自定义指令可直接操控设备。';
+const GW_HINT_HTML = '长按卡片左上角 <b>≡</b> 拖动：<b>拖到面板外松手</b> → 移出 N1 文件夹；TGOS 子设备交回电脑直连，其它设备恢复电脑独立卡片；点击预设按钮或输入自定义指令可直接操控。';
 
 function toast(msg, isErr, isOk){
   const el=$('toast'); if(!el) return;
@@ -757,26 +757,24 @@ function folderCardHtml(f){
     <div class="gw-open-hint">📂 点击打开文件夹</div>
   </div>`;
 }
-function splitHomeDevices(devs, gateways){
+function splitHomeDevices(devs, gateways, groups){
   const gws=(gateways||[]).filter(g=>g && g.kind==='gateway');
   const gwMap=new Map(gws.map(g=>[g.ip,g]));
   const iotByGw=new Map();
-  const outer=[];
   for(const d of (devs||[])){
     const p=d.params||{};
     if(d.protocol==='tgos' && p.via==='gateway' && gwMap.has(p.gateway_ip)){
       if(!iotByGw.has(p.gateway_ip)) iotByGw.set(p.gateway_ip,[]);
       iotByGw.get(p.gateway_ip).push(d);
-    } else {
-      outer.push(d);
     }
   }
+  const groupsObj=(groups && typeof groups==='object')?groups:{};
   const folders=gws.map(gw=>{
     const raw=Array.isArray(gw.children)?gw.children:[];
     const iotKids=iotByGw.get(gw.ip)||[];
     const map=new Map();
     for(const d of iotKids){
-      map.set(d.name, {...d, online:false, gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, via:'gateway'});
+      map.set(d.name, {...d, online:false, managed:'gateway', gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, via:'gateway'});
     }
     for(const c of raw){
       if(!c || typeof c!=='object') continue;
@@ -792,13 +790,30 @@ function splitHomeDevices(devs, gateways){
         protocol:'tgos',
         params:cur.params||{via:'gateway', gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, name:nm},
         online: gw.online===true && c.online===true,
+        managed:'gateway',
         gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, via:'gateway',
       });
+    }
+    // 非 TGOS 设备：逻辑挂进文件夹（执行仍由电脑按原协议完成，N1 不参与）
+    const gnames=Array.isArray(groupsObj[gw.ip])?groupsObj[gw.ip]:[];
+    for(const nm of gnames){
+      if(!nm || map.has(nm)) continue;
+      const d=(devs||[]).find(x=>x.name===nm && x.protocol!=='tgos');
+      if(!d) continue;
+      map.set(nm, {...d, online:null, managed:'pc', gateway_ip:gw.ip, gateway_name:gw.name||gw.ip});
     }
     return {
       ip:gw.ip, name:gw.name||gw.ip, kind:'gateway', fw:gw.fw||'',
       online:gw.online===true, children:[...map.values()],
     };
+  });
+  const inFolder=new Set();
+  for(const f of folders) for(const c of f.children) inFolder.add(c.name);
+  const outer=(devs||[]).filter(d=>{
+    const p=d.params||{};
+    if(d.protocol==='tgos' && p.via==='gateway' && gwMap.has(p.gateway_ip)) return false;
+    if(inFolder.has(d.name)) return false;
+    return true;
   });
   return {folders, outer};
 }
@@ -808,7 +823,7 @@ function apiT(url, ms, opts={}){
     new Promise(res=>setTimeout(()=>res({success:false, _timeout:true, error:'timeout'}), ms)),
   ]);
 }
-function synthesizeGateways(devs){
+function synthesizeGateways(devs, groups){
   const map=new Map();
   for(const d of (devs||[])){
     const p=d.params||{};
@@ -818,6 +833,11 @@ function synthesizeGateways(devs){
       }
     }
   }
+  for(const gwIp of Object.keys(groups||{})){
+    if(gwIp && !map.has(gwIp)){
+      map.set(gwIp, {ip:gwIp, name:gwIp, kind:'gateway', online:false, fw:'', children:[]});
+    }
+  }
   return [...map.values()];
 }
 async function fetchHomeData(){
@@ -825,17 +845,20 @@ async function fetchHomeData(){
   // 超时/失败时用上次成功的网关缓存（标记离线）或从子设备网关参数合成，避免 N1 离线时整页卡十几秒。
   const [dr, gr]=await Promise.all([api('/api/web/devices'), apiT('/api/web/iot/tgos/devices', 4000)]);
   const devs=(dr.success&&dr.data&&dr.data.devices)||[];
-  let gwList=null;
+  let gwList=null, groups={};
   if(gr && gr.success && gr.data && Array.isArray(gr.data.devices)){
     gwList=gr.data.devices.filter(d=>d && d.kind==='gateway');
+    groups=(gr.data.groups && typeof gr.data.groups==='object')?gr.data.groups:{};
     _gwCache=gwList;
+    _gwGroupsCache=groups;
   } else {
+    groups=(_gwGroupsCache && typeof _gwGroupsCache==='object')?_gwGroupsCache:{};
     gwList=(_gwCache&&_gwCache.length)
       ? _gwCache.map(g=>({...g, online:false}))
-      : synthesizeGateways(devs);
+      : synthesizeGateways(devs, groups);
   }
-  const split=splitHomeDevices(devs, gwList);
-  const data={devs, gateways:gwList, folders:split.folders, outer:split.outer};
+  const split=splitHomeDevices(devs, gwList, groups);
+  const data={devs, gateways:gwList, groups, folders:split.folders, outer:split.outer};
   _homeData=data;
   return data;
 }
@@ -872,6 +895,7 @@ function gwClose(){
 }
 function gwChildCardHtml(d, f){
   const online=d.online===true;
+  const isLocal=(d.managed==='pc' || d.protocol!=='tgos');
   const presets=Array.isArray(d.presets)?d.presets:[];
   let ctrl='';
   if(d.device_type==='bool'){
@@ -882,11 +906,14 @@ function gwChildCardHtml(d, f){
   } else {
     ctrl='<span style="font-size:11px;color:var(--muted)">无预设，可发自定义指令</span>';
   }
-  return `<div class="mi-card gw-child has-drag" data-gw-child="1" data-gw-ip="${escAttr(f.ip)}" data-gw-name="${escAttr(f.name)}" data-name="${escAttr(d.name)}" data-type="${escAttr(d.device_type||'complex')}">
+  const meta = isLocal
+    ? `<span class="tag">${escapeHtml(d.protocol||'pc')}</span><span class="tag">PC 代管</span>`
+    : `<span class="tag">tgos</span><span class="tag ${online?'grn':'red'}">${online?'在线':'离线'}</span>`;
+  return `<div class="mi-card gw-child has-drag" data-gw-child="1" data-gw-ip="${escAttr(f.ip)}" data-gw-name="${escAttr(f.name)}" data-name="${escAttr(d.name)}" data-type="${escAttr(d.device_type||'complex')}" data-managed="${isLocal?'pc':'gateway'}">
     ${dragHandleHtml()}
     <div class="mi-ic">${devIcon(d)}</div>
     <div class="mi-name">${escapeHtml(d.name)}</div>
-    <div class="mi-meta"><span class="tag">tgos</span><span class="tag ${online?'grn':'red'}">${online?'在线':'离线'}</span></div>
+    <div class="mi-meta">${meta}</div>
     <div class="mi-ctrl">${ctrl}</div>
     <div class="gw-cmd-row">
       <input class="gw-cmd-input" type="text" placeholder="自定义指令，如 brightness=60" onkeydown="gwChildCustomKey(event,this)">
@@ -913,8 +940,8 @@ function gwRenderPanel(){
       <button class="gw-close" title="关闭" onclick="gwClose()">✕</button>
     </div>
     <div class="gw-hint" id="gwHint">${GW_HINT_HTML}</div>
-    <div class="gw-grid" id="gwGrid">${kids.length ? kids.map(d=>gwChildCardHtml(d,f)).join('') : '<div class="gw-empty">文件夹里暂时没有设备<br><span style="font-size:11.5px">把外面的设备卡片拖到 N1 文件夹卡片上，就能交给 N1 管辖</span></div>'}</div>
-    <div class="gw-foot">N1 负责入网 / 密钥 / 在线检测；电脑按设备名经 N1 转发控制。</div>`;
+    <div class="gw-grid" id="gwGrid">${kids.length ? kids.map(d=>gwChildCardHtml(d,f)).join('') : '<div class="gw-empty">文件夹里暂时没有设备<br><span style="font-size:11.5px">把外面的设备卡片拖到 N1 文件夹卡片上，就能放进 N1 文件夹</span></div>'}</div>
+    <div class="gw-foot">TGOS 子设备由 N1 入网 / 密钥 / 转发控制；非 TGOS 设备挂入文件夹后仍由电脑执行指令。</div>`;
 }
 async function gwChildControl(btn, cmd){
   const card=btn.closest('.gw-child'); if(!card) return;
@@ -945,9 +972,10 @@ async function gwChildCustom(btn){
   const msg=card.querySelector('.gw-child-msg');
   if(!cmd){ if(msg){ msg.className='gw-child-msg err'; msg.textContent='请输入自定义指令'; } return; }
   const name=card.dataset.name, gwIp=card.dataset.gwIp, dtype=card.dataset.type||'complex';
+  const managed=card.dataset.managed||'gateway';
   if(msg){ msg.className='gw-child-msg'; msg.textContent='正在发送「'+cmd+'」…'; }
   let r;
-  if(dtype==='bool'){
+  if(dtype==='bool' && managed==='gateway'){
     r=await api('/api/web/iot/tgos/route',{method:'POST',body:JSON.stringify({gateway_ip:gwIp,name,cmd})});
     if(r.success){ if(msg){ msg.className='gw-child-msg ok'; msg.textContent='已发送：'+cmd; } }
     else { if(msg){ msg.className='gw-child-msg err'; msg.textContent=r.error||'发送失败'; } }
@@ -960,21 +988,30 @@ async function gwChildCustom(btn){
   else { toast('发送失败：'+((r&&r.error)||''), true); }
 }
 async function gwAdoptDevice(gwIp, name, protocol, ip){
-  if(protocol!=='tgos'){ toast('「'+name+'」不是 TGOS 设备，不能交给 N1 管理', true); return; }
-  if(!ip){ toast('设备「'+name+'」缺少 IP，无法交给 N1', true); return; }
-  toast('正在把「'+name+'」交给 N1 管理…');
-  const r=await api('/api/web/iot/tgos/adopt',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, ip})});
-  if(!r.success){ toast('交给 N1 失败：'+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
+  const isLocal=protocol!=='tgos';
+  if(!isLocal && !ip){ toast('设备「'+name+'」缺少 IP，无法交给 N1', true); return; }
+  toast(isLocal ? '正在把「'+name+'」放进 N1 文件夹（电脑代管）…' : '正在把「'+name+'」交给 N1 管理…');
+  const r=isLocal
+    ? await api('/api/web/iot/tgos/gateway/attach',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, name})})
+    : await api('/api/web/iot/tgos/adopt',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, ip})});
+  if(!r.success){ toast((isLocal?'放进文件夹失败：':'交给 N1 失败：')+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
   await refreshHomeViews();
   const gw=(_homeData&&_homeData.folders||[]).find(f=>f.ip===gwIp);
-  toast('✅ 「'+name+'」已交给 '+(gw?gw.name:gwIp)+' 管辖', false, true);
+  toast(isLocal
+    ? '✅ 「'+name+'」已放进 '+(gw?gw.name:gwIp)+' 文件夹（电脑代管）'
+    : '✅ 「'+name+'」已交给 '+(gw?gw.name:gwIp)+' 管辖', false, true);
 }
-async function gwReleaseChild(gwIp, name){
-  toast('正在把「'+name+'」交回电脑直接管辖…');
-  const r=await api('/api/web/iot/tgos/gateway/release',{method:'POST',body:JSON.stringify({gateway_ip:gwIp,name})});
-  if(!r.success){ toast('交回电脑失败：'+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
+async function gwReleaseChild(gwIp, name, managed){
+  const isLocal=(managed==='pc');
+  toast(isLocal ? '正在把「'+name+'」移出 N1 文件夹…' : '正在把「'+name+'」交回电脑直接管辖…');
+  const r=isLocal
+    ? await api('/api/web/iot/tgos/gateway/detach',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, name})})
+    : await api('/api/web/iot/tgos/gateway/release',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, name})});
+  if(!r.success){ toast((isLocal?'移出失败：':'交回电脑失败：')+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
   await refreshHomeViews();
-  toast('✅ 「'+name+'」已交回电脑直接管辖，可在外面卡片继续控制', false, true);
+  toast(isLocal
+    ? '✅ 「'+name+'」已移出 N1 文件夹，恢复电脑独立卡片'
+    : '✅ 「'+name+'」已交回电脑直接管辖，可在外面卡片继续控制', false, true);
 }
 
 // ── 长按 ≡ 拖拽 ──
@@ -1006,8 +1043,8 @@ function dragUpdateChildVisual(d, x, y){
   if(hint){
     hint.classList.toggle('gw-hint-out', outside);
     hint.innerHTML = outside
-      ? '松手 → <b>交回电脑直接管辖</b>（移出「'+escapeHtml(d.card.dataset.gwName||'N1')+'」文件夹）'
-      : '拖到<b>面板外</b>松手 → 交回电脑直接管辖；面板内松手 = 取消';
+      ? '松手 → <b>移出「'+escapeHtml(d.card.dataset.gwName||'N1')+'」文件夹</b>（TGOS 交回电脑直连 / 其它恢复电脑独立卡片）'
+      : '拖到<b>面板外</b>松手 → 移出 N1 文件夹；面板内松手 = 取消';
   }
   if(d.ghost) d.ghost.classList.toggle('gw-ghost-release', outside);
 }
@@ -1028,7 +1065,7 @@ function dragStart(){
   document.body.classList.add('gw-dragging');
   if(d.kind==='outer'){
     const tip=$('gwDragTip');
-    if(tip){ tip.textContent='拖到 N1 文件夹卡片上松手 → 交给 N1 管辖（拖到别处取消）'; tip.classList.add('show'); }
+    if(tip){ tip.textContent='拖到 N1 文件夹卡片上松手 → 放进 N1 文件夹（TGOS 交给 N1；其它设备由电脑代管；拖到别处取消）'; tip.classList.add('show'); }
   } else {
     dragUpdateChildVisual(d, d.startX, d.startY);
   }
@@ -1071,14 +1108,14 @@ function onDragEnd(e){
       const r=panel.getBoundingClientRect();
       outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     }
-    if(outside) action={type:'release', gwIp:d.gwIp, name:d.name};
+    if(outside) action={type:'release', gwIp:d.gwIp, name:d.name, managed:d.managed};
   } else {
     const el=document.elementFromPoint(e.clientX, e.clientY);
     const gw=el && el.closest ? el.closest('[data-gw-card]') : null;
     if(gw) action={type:'adopt', gwIp:gw.dataset.gwCard, name:d.name, protocol:d.protocol, ip:d.ip};
   }
   dragCleanup();
-  if(action && action.type==='release') gwReleaseChild(action.gwIp, action.name);
+  if(action && action.type==='release') gwReleaseChild(action.gwIp, action.name, action.managed);
   else if(action && action.type==='adopt') gwAdoptDevice(action.gwIp, action.name, action.protocol, action.ip);
 }
 function onHandleDown(e){
@@ -1096,6 +1133,7 @@ function onHandleDown(e){
     active:false, timer:null, ghost:null, outside:false, targetGw:null,
     gwIp:card.dataset.gwIp||'', name:card.dataset.name||'',
     protocol:card.dataset.protocol||'', ip:card.dataset.ip||'',
+    managed:card.dataset.managed||'',
   };
   _drag.timer=setTimeout(dragStart, LONG_PRESS_MS);
   e.preventDefault();

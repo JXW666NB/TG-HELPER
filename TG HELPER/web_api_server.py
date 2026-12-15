@@ -713,6 +713,12 @@ def web_device_delete(name):
     try:
         from IOT_manager import iot_manager
         ok = iot_manager.remove_device(name)
+        if ok:
+            try:
+                import tgos_hub
+                tgos_hub.gateway_forget_device(name)   # 同步清掉网关文件夹里的非 TGOS 归属
+            except Exception:
+                pass
         return make_response(True, {"ok": ok}) if ok else make_response(False, error="设备不存在")
     except Exception as e:
         return make_response(False, error=f"删除设备异常: {e}")
@@ -958,6 +964,12 @@ def web_device_update(name):
     try:
         from IOT_manager import iot_manager
         ok = iot_manager.update_device(name, data)
+        if ok and data.get("new_name") and data.get("new_name") != name:
+            try:
+                import tgos_hub
+                tgos_hub.gateway_rename_device(name, data.get("new_name"))
+            except Exception:
+                pass
         return make_response(True, {"ok": ok}) if ok else make_response(False, error="设备不存在或名称冲突")
     except Exception as e:
         return make_response(False, error=f"更新设备失败: {e}")
@@ -1030,6 +1042,7 @@ def tgos_devices():
     return make_response(True, data={
         "devices": devs,
         "gateways": [d for d in devs if d.get("kind") == "gateway"],
+        "groups": tgos_hub.gateway_groups(),
     })
 
 
@@ -1131,6 +1144,43 @@ def tgos_gateway_release():
     if not gateway_ip or not name:
         return make_response(False, error="缺少 gateway_ip 或 name")
     ok, result = tgos_hub.gateway_release(gateway_ip, name)
+    if not ok:
+        return make_response(False, error=str(result))
+    return make_response(True, data=result)
+
+
+@app.route("/api/web/iot/tgos/gateway/attach", methods=["POST"])
+def tgos_gateway_attach():
+    """把非 TGOS 设备放进网关文件夹（逻辑分组；执行仍由电脑按原协议完成）。"""
+    import tgos_hub
+    from IOT_manager import iot_manager
+    body = request.get_json(silent=True) or {}
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not gateway_ip or not name:
+        return make_response(False, error="缺少 gateway_ip 或 name")
+    dev = iot_manager.get_device(name)
+    if dev is None:
+        # 也允许用 ip（如果前端只传 ip）？当前只按设备名分组
+        return make_response(False, error="设备不存在: %s" % name)
+    if getattr(dev, "protocol", "") == "tgos":
+        return make_response(False, error="TGOS 设备请用 adopt 交给网关")
+    ok, result = tgos_hub.gateway_attach(gateway_ip, name)
+    if not ok:
+        return make_response(False, error=str(result))
+    return make_response(True, data=result)
+
+
+@app.route("/api/web/iot/tgos/gateway/detach", methods=["POST"])
+def tgos_gateway_detach():
+    """把非 TGOS 设备移出网关文件夹（恢复电脑独立卡片）。"""
+    import tgos_hub
+    body = request.get_json(silent=True) or {}
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not gateway_ip or not name:
+        return make_response(False, error="缺少 gateway_ip 或 name")
+    ok, result = tgos_hub.gateway_detach(gateway_ip, name)
     if not ok:
         return make_response(False, error=str(result))
     return make_response(True, data=result)

@@ -30,6 +30,8 @@ import urllib.request
 DISCOVER_PORT = 9999
 BIND_PORT = 1225
 STORE = os.path.join(os.path.expanduser("~"), ".tgh_tgos.json")
+# 非 TGOS 设备挂在网关文件夹里的归属表（仅 TG Home 分组/展示；N1 不参与执行）
+GATEWAY_GROUPS = os.path.join(os.path.expanduser("~"), ".tgh_gateway_groups.json")
 _NAME = socket.gethostname() or "TGH-PC"
 _TIMEOUT = 8
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -53,6 +55,39 @@ def _save(data):
         return True
     except Exception:
         return False
+
+
+def _load_groups():
+    try:
+        with open(GATEWAY_GROUPS, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_groups(data):
+    try:
+        with open(GATEWAY_GROUPS, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def _clean_groups(groups):
+    out = {}
+    for gw, names in (groups or {}).items():
+        if not isinstance(names, list):
+            continue
+        seen = []
+        for n in names:
+            n = str(n).strip()
+            if n and n not in seen:
+                seen.append(n)
+        if seen:
+            out[str(gw)] = seen
+    return out
 
 
 # ------------------------------------------------------------------ 网络
@@ -330,6 +365,10 @@ def unbind(ip):
     known = _load()
     known.pop(ip, None)
     _save(known)
+    try:
+        gateway_drop_gateway(ip)   # 网关解绑时清掉它的非 TGOS 归属分组
+    except Exception:
+        pass
     try:
         sync_home()          # 解绑后从 TG Home 设备面板移除
     except Exception:
@@ -819,3 +858,107 @@ def gateway_release(gateway_ip, name):
         "home_name": (res.get("name") if isinstance(res, dict) else "") or name,
         "joined": bool(joined),
     }
+
+
+# ------------------------------ 非 TGOS 设备：逻辑挂进网关文件夹 ------------------------------
+
+def gateway_groups():
+    """返回 {gateway_ip: [设备名, ...]}（只保留当前已绑定的网关）。
+    这是 TG Home 的归属/展示分组：非 TGOS 设备（串口/UDP/TCP/MQTT 等）仍由电脑执行，
+    N1 不参与其控制；用于和真实交给 N1 的 TGOS 子设备统一显示在文件夹里。"""
+    known = _load()
+    groups = _clean_groups(_load_groups())
+    return {ip: names for ip, names in groups.items() if ip in known}
+
+
+def gateway_attach(gateway_ip, name):
+    """把非 TGOS 设备放进网关文件夹（只写 TGH 归属 JSON）。返回 (ok, dict/错误)。"""
+    gateway_ip = str(gateway_ip or "").strip()
+    name = str(name or "").strip()
+    if not gateway_ip or not name:
+        return False, "缺少 gateway_ip 或 name"
+    known = _load()
+    rec = known.get(gateway_ip) or {}
+    if not rec:
+        return False, "网关未绑定: %s" % gateway_ip
+    if str(rec.get("kind") or "").strip().lower() != "gateway":
+        return False, "不是网关设备: %s" % gateway_ip
+    groups = _clean_groups(_load_groups())
+    for gw, names in groups.items():
+        if gw != gateway_ip and name in names:
+            names.remove(name)
+    names = groups.get(gateway_ip) or []
+    if name not in names:
+        names.append(name)
+    groups[gateway_ip] = names
+    if not _save_groups(_clean_groups(groups)):
+        return False, "写入归属表失败"
+    return True, {"gateway_ip": gateway_ip, "name": name, "managed": "pc"}
+
+
+def gateway_detach(gateway_ip, name):
+    """把非 TGOS 设备移出网关文件夹（恢复成外面独立卡片）。返回 (ok, dict/错误)。"""
+    gateway_ip = str(gateway_ip or "").strip()
+    name = str(name or "").strip()
+    if not gateway_ip or not name:
+        return False, "缺少 gateway_ip 或 name"
+    groups = _clean_groups(_load_groups())
+    names = groups.get(gateway_ip) or []
+    if name in names:
+        names.remove(name)
+    if names:
+        groups[gateway_ip] = names
+    else:
+        groups.pop(gateway_ip, None)
+    if not _save_groups(groups):
+        return False, "写入归属表失败"
+    return True, {"gateway_ip": gateway_ip, "name": name, "removed": True}
+
+
+def gateway_forget_device(name):
+    """删除设备时：从所有网关归属分组里清掉它。"""
+    name = str(name or "").strip()
+    if not name:
+        return
+    groups = _clean_groups(_load_groups())
+    changed = False
+    for gw in list(groups.keys()):
+        if name in groups[gw]:
+            groups[gw].remove(name)
+            changed = True
+            if not groups[gw]:
+                groups.pop(gw, None)
+    if changed:
+        _save_groups(groups)
+
+
+def gateway_rename_device(old, new):
+    """设备改名时：同步归属分组里的设备名。"""
+    old = str(old or "").strip()
+    new = str(new or "").strip()
+    if not old or not new or old == new:
+        return
+    groups = _clean_groups(_load_groups())
+    changed = False
+    for gw in list(groups.keys()):
+        if old in groups[gw]:
+            renamed = []
+            for n in groups[gw]:
+                n2 = new if n == old else n
+                if n2 not in renamed:
+                    renamed.append(n2)
+            groups[gw] = renamed
+            changed = True
+    if changed:
+        _save_groups(_clean_groups(groups))
+
+
+def gateway_drop_gateway(gateway_ip):
+    """网关解绑时清掉它的归属分组。"""
+    gateway_ip = str(gateway_ip or "").strip()
+    if not gateway_ip:
+        return
+    groups = _clean_groups(_load_groups())
+    if gateway_ip in groups:
+        groups.pop(gateway_ip, None)
+        _save_groups(groups)
