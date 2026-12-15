@@ -371,6 +371,6 @@ class BasePlugin:
 - **1000 mAh 锂电池**，综合续航约 3 小时
 - **开放系统**：TGOS 运行在 MicroPython（ESP32-P4 + ESP32-C5），支持第三方 Python 应用包安装，不局限于单一功能
 - **AI 智能体 + 工具调用**（DeepSeek）：拍照、调音量、开应用、控制设备；一句话把办公任务交给电脑，电脑自动干活并回传结果
-- **手机 App**（Flutter，见 `TG HELPER MOBILE/`）：约 60fps 屏幕镜像、远程手势、相机取景、录制带声音的 MP4 并自动存入相册
+- **手机 App**（Flutter，见 `TG_HELPER_MOBILE/`）：约 60fps 屏幕镜像、远程手势、相机取景、录制带声音的 MP4 并自动存入相册
 
-源码：[`TG GLASS ULTRA/firmware`](./TG%20GLASS%20ULTRA/firmware/micropython-usermod) · 手机端：[`TG HELPER MOBILE`](./TG%20HELPER%20MOBILE)
+固件框架：[`tgos-sdk/`](./tgos-sdk/README.md) · 手机端：[`TG_HELPER_MOBILE`](./TG_HELPER_MOBILE)

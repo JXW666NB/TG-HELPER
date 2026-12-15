@@ -376,6 +376,6 @@ A pair of AI glasses built for **225–250 CNY**, doing what glasses costing tho
 - **1000 mAh battery**, about 3 hours of mixed use
 - **Open runtime**: TGOS on MicroPython (ESP32-P4 + ESP32-C5); third-party Python app packages can be installed, so it is not limited to one function
 - **AI agent with tool calling** (DeepSeek): take photos, change volume, open apps, control devices, and *hand office tasks to the PC* — one sentence and the computer does the work
-- **Phone app** (Flutter, in `TG HELPER MOBILE/`): ~60 fps screen mirror, remote gestures, camera viewfinder, and MP4 recording with sound straight into the gallery
+- **Phone app** (Flutter, in `TG_HELPER_MOBILE/`): ~60 fps screen mirror, remote gestures, camera viewfinder, and MP4 recording with sound straight into the gallery
 
-Source: [`TG GLASS ULTRA/firmware`](./TG%20GLASS%20ULTRA/firmware/micropython-usermod) · Phone app: [`TG HELPER MOBILE`](./TG%20HELPER%20MOBILE)
+Firmware framework: [`tgos-sdk/`](./tgos-sdk/README.md) · Phone app: [`TG_HELPER_MOBILE`](./TG_HELPER_MOBILE)
