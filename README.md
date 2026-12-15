@@ -340,3 +340,42 @@ This project uses a large number of third-party open-source software; for the fu
 
 **Holy shit, finally done.**
 — JXW, on a sleepless night in 2026
+---
+
+## TGAI 生态（四大天王）
+
+<p align="center">
+  <strong>从训练到部署，全链路覆盖</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/JXW666NB/TGAI-GUI-NLP"><img src="https://img.shields.io/badge/%F0%9F%A7%A0_TGAI_NLP-PyTorch%E8%AE%AD%E7%BB%83-blue" alt="TGAI NLP"></a>
+  <a href="https://github.com/JXW666NB/TGAI-GO"><img src="https://img.shields.io/badge/%F0%9F%9A%80_TGAI_GO-C%2FC%2B%2B%E6%8E%A8%E7%90%86-green" alt="TGAI GO"></a>
+  <a href="https://github.com/JXW666NB/TGAI_CHAT"><img src="https://img.shields.io/badge/%F0%9F%93%B1_TGAI_CHAT-Android%20APP-red" alt="TGAI CHAT"></a>
+  <a href="https://github.com/JXW666NB/TG-HELPER"><img src="https://img.shields.io/badge/%F0%9F%9B%A0%EF%B8%8F_TG--HELPER-%E6%A1%8C%E9%9D%A2%E5%8A%A9%E6%89%8B-purple" alt="TG-HELPER"></a>
+</p>
+
+| 项目 | 说明 | 生态角色 |
+|------|------|---------|
+| [TGAI NLP](https://github.com/JXW666NB/TGAI-GUI-NLP) | PyTorch 训练框架 + GUI + WebUI + QQ 机器人 | **上游**：训练模型、导出 .TG |
+| [TGAI GO](https://github.com/JXW666NB/TGAI-GO) | C/C++ 推理引擎，跨平台运行 .TG 模型 | **中游**：模型推理 |
+| [TGAI CHAT](https://github.com/JXW666NB/TGAI_CHAT) | Android 手机 APP，离线运行 .TG 模型 | **下游**：移动端推理 |
+| **TG-HELPER** | 桌面 AI 助手，本地化智能办公 | **下游**：你在这里 |
+
+
+
+---
+
+## 🕶️ TG GLASS ULTRA — AI smart glasses (2026)
+
+A pair of AI glasses built for **225–250 CNY**, doing what glasses costing thousands do:
+
+- **160×80 full-colour HUD** showing clock, notifications, menus and AI answers
+- **Mid-air gesture control** (PAJ7620) — swipe left/right/up/down, push forward to confirm
+- **Camera** with hardware JPEG encoding
+- **1000 mAh battery**, about 3 hours of mixed use
+- **Open runtime**: TGOS on MicroPython (ESP32-P4 + ESP32-C5); third-party Python app packages can be installed, so it is not limited to one function
+- **AI agent with tool calling** (DeepSeek): take photos, change volume, open apps, control devices, and *hand office tasks to the PC* — one sentence and the computer does the work
+- **Phone app** (Flutter, in `TG HELPER MOBILE/`): ~60 fps screen mirror, remote gestures, camera viewfinder, and MP4 recording with sound straight into the gallery
+
+Source: [`TG GLASS ULTRA/firmware`](./TG%20GLASS%20ULTRA/firmware/micropython-usermod) · Phone app: [`TG HELPER MOBILE`](./TG%20HELPER%20MOBILE)

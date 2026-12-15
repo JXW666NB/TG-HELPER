@@ -334,3 +334,43 @@ class BasePlugin:
 
 **踏马的终于肝完力**
 —— JXW, 2026 年某个通宵的凌晨
+
+---
+
+## TGAI 生态（四大天王）
+
+<p align="center">
+  <strong>从训练到部署，全链路覆盖</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/JXW666NB/TGAI-GUI-NLP"><img src="https://img.shields.io/badge/%F0%9F%A7%A0_TGAI_NLP-PyTorch%E8%AE%AD%E7%BB%83-blue" alt="TGAI NLP"></a>
+  <a href="https://github.com/JXW666NB/TGAI-GO"><img src="https://img.shields.io/badge/%F0%9F%9A%80_TGAI_GO-C%2FC%2B%2B%E6%8E%A8%E7%90%86-green" alt="TGAI GO"></a>
+  <a href="https://github.com/JXW666NB/TGAI_CHAT"><img src="https://img.shields.io/badge/%F0%9F%93%B1_TGAI_CHAT-Android%20APP-red" alt="TGAI CHAT"></a>
+  <a href="https://github.com/JXW666NB/TG-HELPER"><img src="https://img.shields.io/badge/%F0%9F%9B%A0%EF%B8%8F_TG--HELPER-%E6%A1%8C%E9%9D%A2%E5%8A%A9%E6%89%8B-purple" alt="TG-HELPER"></a>
+</p>
+
+| 项目 | 说明 | 生态角色 |
+|------|------|---------|
+| [TGAI NLP](https://github.com/JXW666NB/TGAI-GUI-NLP) | PyTorch 训练框架 + GUI + WebUI + QQ 机器人 | **上游**：训练模型、导出 .TG |
+| [TGAI GO](https://github.com/JXW666NB/TGAI-GO) | C/C++ 推理引擎，跨平台运行 .TG 模型 | **中游**：模型推理 |
+| [TGAI CHAT](https://github.com/JXW666NB/TGAI_CHAT) | Android 手机 APP，离线运行 .TG 模型 | **下游**：移动端推理 |
+| **TG-HELPER** | 桌面 AI 助手，本地化智能办公 | **下游**：你在这里 |
+
+
+
+---
+
+## 🕶️ TG GLASS ULTRA 智能眼镜（2026）
+
+整机成本 **225~250 元**，做到千元级智能眼镜才有的能力：
+
+- **160×80 全彩屏 HUD**：时间、通知、菜单、AI 回答直接显示在眼前
+- **隔空手势操控**（PAJ7620）：左右滑、上下滑、靠近确认，无需触碰
+- **摄像头**：硬件 JPEG 编码，可拍照、识物、远程取景
+- **1000 mAh 锂电池**，综合续航约 3 小时
+- **开放系统**：TGOS 运行在 MicroPython（ESP32-P4 + ESP32-C5），支持第三方 Python 应用包安装，不局限于单一功能
+- **AI 智能体 + 工具调用**（DeepSeek）：拍照、调音量、开应用、控制设备；一句话把办公任务交给电脑，电脑自动干活并回传结果
+- **手机 App**（Flutter，见 `TG HELPER MOBILE/`）：约 60fps 屏幕镜像、远程手势、相机取景、录制带声音的 MP4 并自动存入相册
+
+源码：[`TG GLASS ULTRA/firmware`](./TG%20GLASS%20ULTRA/firmware/micropython-usermod) · 手机端：[`TG HELPER MOBILE`](./TG%20HELPER%20MOBILE)
