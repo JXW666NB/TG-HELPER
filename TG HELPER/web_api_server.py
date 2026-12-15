@@ -1027,7 +1027,10 @@ def tgos_devices():
         devs = tgos_hub.devices()
     except Exception as exc:
         return make_response(False, error="读取失败: %s" % str(exc)[:120])
-    return make_response(True, data={"devices": devs})
+    return make_response(True, data={
+        "devices": devs,
+        "gateways": [d for d in devs if d.get("kind") == "gateway"],
+    })
 
 
 @app.route("/api/web/iot/tgos/state", methods=["POST"])
@@ -1035,8 +1038,12 @@ def tgos_state():
     import tgos_hub
     body = request.get_json(silent=True) or {}
     ip = str(body.get("ip") or "").strip()
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if gateway_ip and name:
+        return make_response(True, data=tgos_hub.state(ip, name=name, gateway_ip=gateway_ip))
     if not ip:
-        return make_response(False, error="缺少 ip")
+        return make_response(False, error="缺少 ip（网关子设备请传 gateway_ip + name）")
     return make_response(True, data=tgos_hub.state(ip))
 
 
@@ -1045,10 +1052,15 @@ def tgos_cmd():
     import tgos_hub
     body = request.get_json(silent=True) or {}
     ip = str(body.get("ip") or "").strip()
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    name = str(body.get("name") or "").strip()
     cmd = str(body.get("cmd") or "").strip()
-    if not ip or not cmd:
-        return make_response(False, error="缺少 ip 或 cmd")
-    res = tgos_hub.command(ip, cmd)
+    if not cmd or (not ip and not (gateway_ip and name)):
+        return make_response(False, error="缺少 ip（或 gateway_ip + name）或 cmd")
+    if gateway_ip and name:
+        res = tgos_hub.command(ip, cmd, name=name, gateway_ip=gateway_ip)
+    else:
+        res = tgos_hub.command(ip, cmd)
     if isinstance(res, dict) and res.get("ok"):
         return make_response(True, data=res)
     return make_response(False, data=res, error=str(res)[:160])
@@ -1063,6 +1075,66 @@ def tgos_unbind():
         return make_response(False, error="缺少 ip")
     tgos_hub.unbind(ip)
     return make_response(True, data={"ip": ip})
+
+
+# ---- TGOS 网关（N1） ----
+
+@app.route("/api/web/iot/tgos/adopt", methods=["POST"])
+def tgos_adopt():
+    """把扫描到的设备交给网关 N1：N1 自己 join+bind 并保管密钥，电脑删除其直连记录。"""
+    import tgos_hub
+    body = request.get_json(silent=True) or {}
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    ip = str(body.get("ip") or "").strip()
+    if not gateway_ip or not ip:
+        return make_response(False, error="缺少 gateway_ip 或 ip")
+    ok, result = tgos_hub.gateway_adopt(gateway_ip, ip)
+    if not ok:
+        return make_response(False, error=str(result))
+    return make_response(True, data=result)
+
+
+@app.route("/api/web/iot/tgos/gateway/refresh", methods=["POST"])
+def tgos_gateway_refresh():
+    import tgos_hub
+    body = request.get_json(silent=True) or {}
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    if not gateway_ip:
+        return make_response(False, error="缺少 gateway_ip")
+    ok, result = tgos_hub.gateway_refresh(gateway_ip)
+    if not ok:
+        return make_response(False, error=str(result))
+    return make_response(True, data=result)
+
+
+@app.route("/api/web/iot/tgos/gateway/remove", methods=["POST"])
+def tgos_gateway_remove():
+    import tgos_hub
+    body = request.get_json(silent=True) or {}
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not gateway_ip or not name:
+        return make_response(False, error="缺少 gateway_ip 或 name")
+    ok, result = tgos_hub.gateway_remove(gateway_ip, name)
+    if not ok:
+        return make_response(False, error=str(result))
+    return make_response(True, data=result)
+
+
+@app.route("/api/web/iot/tgos/route", methods=["POST"])
+def tgos_route():
+    """按「网关 + 设备名 + 指令」控制子设备（PC/AI 不需要子设备 IP）。"""
+    import tgos_hub
+    body = request.get_json(silent=True) or {}
+    gateway_ip = str(body.get("gateway_ip") or "").strip()
+    name = str(body.get("name") or "").strip()
+    cmd = str(body.get("cmd") or "").strip()
+    if not gateway_ip or not name or not cmd:
+        return make_response(False, error="缺少 gateway_ip / name / cmd")
+    res = tgos_hub.gateway_route(gateway_ip, name, cmd)
+    if isinstance(res, dict) and res.get("ok"):
+        return make_response(True, data=res)
+    return make_response(False, data=res, error=str(res)[:160])
 
 
 @app.route("/api/web/sensors", methods=["GET"])

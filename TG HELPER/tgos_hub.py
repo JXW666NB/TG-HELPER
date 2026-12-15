@@ -302,13 +302,24 @@ def bind(ip, key=None):
             prof = ident.get("profile")
     if isinstance(prof, dict):
         rec["profile"] = prof
+    if r.get("kind"):
+        rec["kind"] = r.get("kind")
+    if r.get("fw"):
+        rec["fw"] = r.get("fw")
+    if not rec.get("kind"):
+        ident = info(ip)
+        if isinstance(ident, dict):
+            rec["kind"] = ident.get("kind") or ""
+            rec["fw"] = ident.get("fw") or rec.get("fw") or ""
+            if isinstance(ident.get("profile"), dict) and not rec.get("profile"):
+                rec["profile"] = ident["profile"]
     known[ip] = rec
     _save(known)
     try:
         sync_home()          # 绑定后立刻出现在 TG Home 设备面板
     except Exception:
         pass
-    return True, {"ip": ip, "name": rec["name"], "key_id": key_id}
+    return True, {"ip": ip, "name": rec["name"], "key_id": key_id, "kind": rec.get("kind") or ""}
 
 
 def unbind(ip):
@@ -326,59 +337,233 @@ def unbind(ip):
     return True
 
 
+def _probe_ident(ip):
+    try:
+        return _http("GET", "http://%s/id" % ip, timeout=4)
+    except Exception:
+        return None
+
+
+def _kind_of(rec, ident=None):
+    k = (ident or {}).get("kind") or (rec or {}).get("kind") or ""
+    return str(k).strip().lower()
+
+
+def gateway_devices(ip):
+    """向网关（N1）拉取旗下设备列表；失败返回 None（区别于空列表）。"""
+    try:
+        r = _http("GET", "http://%s/gateway/devices" % ip, timeout=5)
+    except Exception:
+        return None
+    if not isinstance(r, dict) or not r.get("ok"):
+        return None
+    devs = r.get("devices")
+    return devs if isinstance(devs, list) else []
+
+
+def gateways(check_online=True):
+    """已绑定的网关列表；每条带 children 与 children_count。"""
+    return [d for d in devices(check_online=check_online) if d.get("kind") == "gateway"]
+
+
+def _child_profile(child):
+    """子设备自述 profile：从设备 /info 临时读取，不写入任何持久文件。"""
+    ip = str((child or {}).get("ip") or "").strip()
+    if not ip:
+        return {}
+    try:
+        ident = info(ip)
+    except Exception:
+        ident = None
+    if isinstance(ident, dict) and isinstance(ident.get("profile"), dict):
+        return ident["profile"]
+    return {}
+
+
+def _accept_if_known(rec, ident):
+    """开机对暗号：/id 里的 key_id 匹配绑定记录时回 tg_accept，让设备安静下来。"""
+    key_id = (ident or {}).get("key_id")
+    if key_id and rec.get("key_id") and key_id == rec.get("key_id"):
+        try:
+            accept(rec.get("ip") or "")
+        except Exception:
+            pass
+
+
 def devices(check_online=True):
-    """已绑定设备列表；check_online 时逐个查 /id 并校验 key_id。"""
+    """已绑定设备列表（含网关与其子设备）；check_online 时逐个查 /id 并校验 key_id。"""
     known = _load()
     if not known:
         return []
-
-    def probe(ip):
-        try:
-            return ip, _http("GET", "http://%s/id" % ip, timeout=4)
-        except Exception:
-            return ip, None
 
     idents = {}
     if check_online:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(8, len(known))) as pool:
-            for ip, ident in pool.map(probe, list(known.keys())):
+            for ip, ident in pool.map(lambda x: (x, _probe_ident(x)), list(known.keys())):
                 idents[ip] = ident
 
-    out = []
+    direct = []
+    gateway_items = []
+    child_items = []
+    child_ips = set()
+    child_names = set()
     for ip, rec in known.items():
         item = dict(rec)
         item.pop("key", None)          # 密钥不出电脑
-        ident = idents.get(ip)
-        item["online"] = ident is not None or not check_online
+        ident = idents.get(ip) if check_online else None
+        kind = _kind_of(rec, ident)
+        item["online"] = (ident is not None) if check_online else True
         item["key_ok"] = bool(ident and ident.get("key_id") and ident.get("key_id") == rec.get("key_id"))
         if ident:
             item["name"] = ident.get("name") or item.get("name")
             item["kind"] = ident.get("kind") or item.get("kind")
             item["fw"] = ident.get("fw") or item.get("fw")
+        item["kind"] = kind or item.get("kind") or ""
+        if check_online:
+            _accept_if_known(rec, ident)
+        if kind == "gateway":
+            gw = item
+            ch = gateway_devices(ip) if (not check_online or ident is not None) else None
+            if ch is None:
+                ch = []
+            gw["children"] = ch
+            gw["children_count"] = len(ch)
+            gateway_items.append(gw)
+            for c in ch:
+                if not isinstance(c, dict):
+                    continue
+                ci = dict(c)
+                ci["gateway_ip"] = ip
+                ci["gateway_name"] = gw.get("name") or ip
+                ci["via"] = "gateway"
+                ci["key_ok"] = True
+                child_items.append(ci)
+                child_ips.add(str(ci.get("ip") or ""))
+                child_names.add(str(ci.get("name") or ""))
+        else:
+            direct.append((ip, item))
+
+    out = []
+    for ip, item in direct:
+        # 已被网关接管的旧直连记录不再重复列出
+        if (ip and ip in child_ips) or (item.get("name") and item.get("name") in child_names):
+            continue
         out.append(item)
+    out.extend(child_items)
+    out.extend(gateway_items)
     try:
         sync_home()
     except Exception:
         pass
-    return sorted(out, key=lambda d: d.get("name") or d.get("ip", ""))
+    return sorted(out, key=lambda d: (0 if d.get("kind") == "gateway" else 1, d.get("name") or d.get("ip", "")))
 
 
 def sync_home():
-    """把已绑定的 TGOS 设备同步进 TG Home 设备表（IOT_manager / devices.json）：
-    让它们像手动注册的设备一样出现在设备面板；device_type 与按钮(预设)全部来自设备在配对时
-    主动上报的 profile；控制通过 protocol="tgos" 走 tgos_hub.command(ip, cmd)。"""
+    """把已绑定的 TGOS 设备同步进 TG Home 设备表（IOT_manager / devices.json）。
+    - 直连设备：按设备自述 profile 同步，控制走 tgos_hub.command(ip, cmd)。
+    - 网关（N1）：只同步其子设备；控制按「设备名 + 指令」经 N1 /gateway/route 转发，
+      PC 不保存子设备的 IP/端口/密钥（子设备 IP 仅在同步时临时用于读取 profile）。
+    网关离线时保留上一次的子设备条目，避免设备面板闪没。"""
     try:
         from IOT_manager import iot_manager
     except Exception:
         return False
     known = _load()
     changed = False
-    want = {}
+
+    # 1) 探测每个绑定：网关先拉子设备
+    kinds = {}
+    gw_children = {}
+    offline_gateways = set()
     for ip, rec in known.items():
+        ident = _probe_ident(ip)
+        kind = _kind_of(rec, ident)
+        kinds[ip] = kind
+        if ident and ident.get("kind") and rec.get("kind") != ident.get("kind"):
+            rec["kind"] = ident.get("kind")
+            changed = True
+        if ident and ident.get("fw") and rec.get("fw") != ident.get("fw"):
+            rec["fw"] = ident.get("fw")
+            changed = True
+        if kind == "gateway":
+            ch = gateway_devices(ip)
+            if ch is None:
+                offline_gateways.add(ip)
+                continue
+            gw_children[ip] = {
+                "name": (ident or {}).get("name") or rec.get("name") or ip,
+                "children": ch,
+            }
+
+    child_names = set()
+    child_ips = set()
+    for gw_ip, g in gw_children.items():
+        for c in g["children"]:
+            if isinstance(c, dict):
+                child_names.add(str(c.get("name") or ""))
+                child_ips.add(str(c.get("ip") or ""))
+
+    want = {}
+
+    # 2) 网关子设备 -> TG Home 设备
+    for gw_ip, g in gw_children.items():
+        gw_name = g["name"]
+        for c in g["children"]:
+            if not isinstance(c, dict):
+                continue
+            cname = str(c.get("name") or "").strip() or str(c.get("ip") or "").strip()
+            if not cname:
+                continue
+            cprof = _child_profile(c)
+            dtype = str(cprof.get("device_type") or "complex").lower()
+            if dtype not in ("bool", "complex"):
+                dtype = "complex"
+            controls = cprof.get("controls") if isinstance(cprof.get("controls"), list) else []
+            presets = []
+            for ctl in controls:
+                if not isinstance(ctl, dict):
+                    continue
+                cmd = str(ctl.get("cmd") or ctl.get("msg") or "").strip()
+                nm = str(ctl.get("name") or cmd).strip()
+                if cmd:
+                    presets.append({"name": nm or cmd, "msg": cmd})
+            on_msg = str(cprof.get("on_msg") or "on")
+            off_msg = str(cprof.get("off_msg") or "off")
+            dev_name = cname
+            cur = iot_manager.get_device(dev_name)
+            if cur is not None and getattr(cur, "protocol", "") != "tgos":
+                dev_name = "%s-%s" % (dev_name, gw_ip)     # 避免覆盖手动注册的同名设备
+            notes = ("TGOS 自动注册设备（由网关 %s 接管）\n"
+                     "设备: %s (%s)\n"
+                     "网关: %s (%s)\n"
+                     "控制经网关按名字转发；PC 不保存子设备 IP/端口/密钥。\n"
+                     "控制项: %s" % (
+                         gw_name, cname, c.get("kind") or "", gw_name, gw_ip,
+                         "、".join(p["name"] for p in presets) if presets else "(无)"))
+            want[dev_name] = {
+                "name": dev_name,
+                "device_type": dtype,
+                "protocol": "tgos",
+                "params": {
+                    "ip": gw_ip, "port": 80, "via": "gateway",
+                    "gateway_ip": gw_ip, "gateway_name": gw_name, "name": cname,
+                },
+                "on_msg": on_msg,
+                "off_msg": off_msg,
+                "presets": presets,
+                "icon": "",
+                "notes": notes,
+            }
+
+    # 3) 直连设备（非网关、且不在任何网关旗下）
+    for ip, rec in known.items():
+        if kinds.get(ip) == "gateway":
+            continue
+        if ip in child_ips or (rec.get("name") in child_names):
+            continue
         prof = rec.get("profile") if isinstance(rec.get("profile"), dict) else {}
         if not prof:
-            # 旧绑定记录没有 profile：向设备 /info 补拉（设备主动上报的控制定义）
             try:
                 ident = info(ip)
                 if isinstance(ident, dict) and isinstance(ident.get("profile"), dict):
@@ -404,7 +589,7 @@ def sync_home():
         dev_name = str(rec.get("home_name") or rec.get("name") or ip).strip() or ip
         cur = iot_manager.get_device(dev_name)
         if cur is not None and getattr(cur, "protocol", "") != "tgos":
-            dev_name = "%s-%s" % (dev_name, ip)     # 避免覆盖用户手动注册的同名设备
+            dev_name = "%s-%s" % (dev_name, ip)
         if rec.get("home_name") != dev_name:
             rec["home_name"] = dev_name
             changed = True
@@ -423,6 +608,8 @@ def sync_home():
             "icon": "",
             "notes": notes,
         }
+
+    # 4) 应用 want
     for name, data in want.items():
         cur = iot_manager.get_device(name)
         try:
@@ -440,9 +627,17 @@ def sync_home():
                 })
         except Exception:
             pass
-    # 清理已经解绑/不在绑定表里的 TGOS 自动设备
+
+    # 5) 清理：不在 want 中的自动 tgos 设备移除；网关离线时保留其子设备
+    preserve = set()
     for name, dev in list(iot_manager.devices.items()):
-        if getattr(dev, "protocol", "") == "tgos" and name not in want:
+        if getattr(dev, "protocol", "") != "tgos" or name in want:
+            continue
+        params = dev.params if isinstance(dev.params, dict) else {}
+        if params.get("via") == "gateway" and params.get("gateway_ip") in offline_gateways:
+            preserve.add(name)
+    for name, dev in list(iot_manager.devices.items()):
+        if getattr(dev, "protocol", "") == "tgos" and name not in want and name not in preserve:
             try:
                 iot_manager.remove_device(name)
             except Exception:
@@ -470,16 +665,96 @@ def accept(ip):
         sock.close()
 
 
-def state(ip):
+def state(ip, name=None, gateway_ip=None):
+    """查询设备状态；gateway_ip+name 时经网关代理查询子设备。"""
+    if gateway_ip and name:
+        return gateway_state(gateway_ip, name)
     try:
         return _http("GET", "http://%s/state" % ip, timeout=3)
     except Exception as exc:
         return {"error": str(exc)[:80]}
 
 
-def command(ip, cmd):
+def command(ip, cmd, name=None, gateway_ip=None):
+    """控制设备；gateway_ip+name 时按名字经网关转发，否则直连 /cmd。"""
+    if gateway_ip and name:
+        return gateway_route(gateway_ip, name, cmd)
     try:
         return _http("GET", "http://%s/cmd?cmd=%s" % (ip, urllib.parse.quote(str(cmd), safe="=,+-_.")), timeout=3)
     except Exception as exc:
         return {"ok": 0, "error": str(exc)[:80]}
 
+
+# ------------------------------ 网关（N1）动作 ------------------------------
+
+def gateway_route(gateway_ip, name, cmd):
+    """PC/AI 只发「设备名 + 指令」，由网关找到子设备并转发。"""
+    try:
+        return _http("POST", "http://%s/gateway/route" % gateway_ip,
+                     {"name": name, "cmd": cmd}, timeout=8)
+    except Exception as exc:
+        return {"ok": 0, "error": str(exc)[:100]}
+
+
+def gateway_state(gateway_ip, name):
+    try:
+        return _http("GET", "http://%s/gateway/state?name=%s" % (
+            gateway_ip, urllib.parse.quote(str(name))), timeout=6)
+    except Exception as exc:
+        return {"error": str(exc)[:100]}
+
+
+def gateway_refresh(gateway_ip):
+    """重新向网关拉取子设备并同步到 TG Home；返回 (ok, 子设备列表或错误)。"""
+    ch = gateway_devices(gateway_ip)
+    if ch is None:
+        return False, "网关未响应: %s" % gateway_ip
+    try:
+        sync_home()
+    except Exception:
+        pass
+    return True, {"gateway_ip": gateway_ip, "devices": ch}
+
+
+def gateway_adopt(gateway_ip, child_ip):
+    """把扫描到的设备交给网关：网关自己 join+bind，密钥只存网关；PC 删除该设备的直连记录。"""
+    try:
+        r = _http("POST", "http://%s/gateway/adopt" % gateway_ip,
+                  {"ip": child_ip}, timeout=25)
+    except Exception as exc:
+        return False, "网关未响应: %s" % str(exc)[:100]
+    if not isinstance(r, dict) or not r.get("ok"):
+        return False, "网关接管失败: %s" % str(r)[:160]
+    known = _load()
+    removed = []
+    name = str(r.get("name") or "")
+    for k in list(known.keys()):
+        if k == gateway_ip:
+            continue
+        rec = known.get(k) or {}
+        if k == child_ip or (name and rec.get("name") == name):
+            removed.append(k)
+            known.pop(k, None)
+    if removed:
+        _save(known)
+    try:
+        sync_home()
+    except Exception:
+        pass
+    return True, r
+
+
+def gateway_remove(gateway_ip, name):
+    """让网关忘掉一个子设备；同时从 TG Home 设备表移除。"""
+    try:
+        r = _http("POST", "http://%s/gateway/remove" % gateway_ip,
+                  {"name": name}, timeout=8)
+    except Exception as exc:
+        return False, "网关未响应: %s" % str(exc)[:100]
+    if not isinstance(r, dict) or not r.get("ok"):
+        return False, "网关移除失败: %s" % str(r)[:160]
+    try:
+        sync_home()
+    except Exception:
+        pass
+    return True, r

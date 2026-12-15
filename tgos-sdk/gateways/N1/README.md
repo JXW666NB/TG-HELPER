@@ -1,0 +1,103 @@
+# TG 智能网关 N1（ESP32 经典版 + SSD1306 128×64）
+
+N1 是 TGOS 生态里的 **局域网设备中枢 / 网关**：电脑（TG Helper）只绑定 N1 一台设备；台灯 L2 等 TGOS 设备由 N1 负责发现、入网（join/bind）、密钥保管、在线检测与按名字转发控制。PC 不保存子设备 IP、端口或密钥。
+
+> 与眼镜 / 台灯不同，N1 是独立的 **ESP-IDF 原生工程**（不跑 MicroPython），因为它的职责只有网络、注册表与 OLED 状态显示；不需要 MicroPython 运行时。
+
+## 1. 角色
+
+| 角色 | 说明 |
+|---|---|
+| **设备角色**（对电脑） | 和台灯相同的 TGOS 发现/入职/绑定协议：UDP 9999 广播 `kind="gateway"`、端口 1225 提供 `/info` `/bind` `/unbind`；绑定后每次开机用 `key_id` 对暗号（`tg_accept`）。 |
+| **网关角色**（对子设备） | 维护子设备注册表（名称/类型/IP/密钥，最多 8 台，存 NVS `tgos_hub`）；扫描/接管子设备、按名字转发 `/cmd`、代理 `/state`、移除时让子设备 `/unbind`。 |
+
+## 2. 硬件与接线
+
+- 主控：**ESP32-D0WD-V3**（经典 ESP32，4 MB Flash；已验证 4 MB / 40 MHz DIO）
+- 屏幕：**SSD1306 128×64 OLED（I²C）**
+  - `SDA = GPIO21`，`SCL = GPIO22`，地址 **0x3C**，3.3 V 供电
+  - 固件在 `main/n1_main.c` 顶部 `OLED_SDA/OLED_SCL/OLED_ADDR` 可改
+  - **没有接 OLED 也能工作**：串口打印 `no OLED, gateway still running`，网关/HTTP/UDP 功能照常
+- 串口：CH340（例如 `COM17`，115200 8N1）；`build` 后按 `build/flash_args` 烧录
+
+OLED 显示内容：`TGOS N1`、WiFi 状态与 IP、子设备数量、是否已绑定 TG Home、时间（SNTP 同步后）。
+
+## 3. 构建与烧录（已验证）
+
+环境：ESP-IDF **v5.5.6**（`IDF_PATH=D:\esp\esp-idf-5.5.6`，工具链在 `D:\esp\espressif`）。
+
+```powershell
+$idf = 'D:\esp\esp-idf-5.5.6'; $tools = 'D:\esp\espressif'
+$env:IDF_PATH = $idf; $env:IDF_TOOLS_PATH = $tools
+$env:IDF_PYTHON_ENV_PATH = "$tools\python_env\idf5.5_py3.12_env"
+$env:ESP_IDF_VERSION = '5.5'; $env:IDF_VER = 'v5.5.6'
+$env:ESP_ROM_ELF_DIR = "$tools\tools\esp-rom-elfs\20260528\"
+$env:IDF_COMPONENT_MANAGER = '0'
+$env:TMP = 'D:\temp\buildtmp'; $env:TEMP = 'D:\temp\buildtmp'
+$env:PATH = (@("$tools\tools\xtensa-esp-elf\esp-14.2.0_20260121\xtensa-esp-elf\bin",
+               "$tools\tools\cmake\3.30.2\bin", "$tools\tools\ninja\1.12.1",
+               "$tools\tools\idf-exe\1.0.3") -join ';') + ';' + $env:PATH
+$pyidf = "$tools\python_env\idf5.5_py3.12_env\Scripts\python.exe"
+
+& $pyidf "$idf\tools\idf.py" -C "<本目录>" build
+& $pyidf -m esptool --chip esp32 -p COM17 -b 460800 --before default_reset --after hard_reset `
+    write_flash --flash_mode dio --flash_freq 40m --flash_size 4MB `
+    0x1000  build\bootloader\bootloader.bin `
+    0x8000  build\partition_table\partition-table.bin `
+    0x10000 build\tgos_n1.bin
+```
+
+分区（`CONFIG_PARTITION_TABLE_SINGLE_APP`）：nvs `0x9000`(24K)、phy_init `0xf000`、factory app `0x10000`(1M)。
+
+## 4. 配网（Wi-Fi 凭据写 NVS）
+
+N1 **没有 AP 配网页面**；Wi-Fi SSID/密码通过 NVS 命名空间 `tgos_lan` 的 `ssid` / `pass` 提供（与台灯 L2 一致）。
+注意：固件用 `nvs_get_blob` 读取，**CSV 必须用 `hex2bin` 编码**（`data,string` 会写成 NVS string，`nvs_get_blob` 返回类型不匹配，设备会报 `no wifi credentials`）。
+
+```powershell
+# 把 esp8266 / 82663232 换成你的 2.4G Wi-Fi（不支持 5G-only）
+$csv = 'D:\temp\n1_nvs.csv'
+$lines = @(
+  'key,type,encoding,value',
+  'tgos_lan,namespace,,',
+  'ssid,data,hex2bin,65737038323636',
+  'pass,data,hex2bin,3832363633323332'
+)
+$lines | Set-Content -LiteralPath $csv -Encoding ascii
+& $pyidf "$idf\components\nvs_flash\nvs_partition_generator\nvs_partition_gen.py" generate $csv D:\temp\n1_nvs.bin 0x6000
+& $pyidf -m esptool --chip esp32 -p COM17 -b 460800 --before default_reset --after hard_reset `
+    write_flash --flash_mode dio --flash_freq 40m --flash_size 4MB 0x9000 D:\temp\n1_nvs.bin
+```
+
+> 快捷生成 hex：`python -c "print(b'你的SSID'.hex())"`、`python -c "print(b'你的密码'.hex())"`。
+> 写入 NVS 时**不要整片擦除**（`erase_flash` 会清掉 Wi-Fi 与绑定/子设备）；重刷 app 仅写 `0x10000` 即可保留。
+
+## 5. 网关 HTTP API（TCP 80）
+
+| 接口 | 说明 |
+|---|---|
+| `GET /id` | 自身信息：`name/kind/fw/ip/port/bound/key_id/children` |
+| `GET /gateway/devices` | 子设备列表：`[{name,kind,ip,online,key_id}]`（列出前会探测子设备 `/id` 更新在线状态） |
+| `POST /gateway/adopt {"ip":"..."}` | 让 N1 去 join+bind 指定设备（N1 生成并保管密钥），返回子设备信息 |
+| `POST /gateway/route {"name":"台灯L2","cmd":"brightness=80"}` | 按名字找子设备并转发 `/cmd` |
+| `GET /gateway/state?name=台灯L2` | 代理查询子设备 `/state`（支持 URL 编码中文名） |
+| `POST /gateway/remove {"name":"..."}` | 解绑子设备（调子设备 `/unbind`，让它恢复广播）+ 从注册表移除 |
+
+绑定端口（TCP 1225）：`GET /info`、`POST /bind {"key":"...","pc":"..."}`、`POST /unbind`；UDP 9999：`TGOS-DISCOVER`/`TGH-DISCOVER` 应答、`tg_join` → `tg_join_ack`、`tg_accept`；作为网关还会对子设备公告按 `key_id` 回 `tg_accept`。
+
+## 6. 与 TG Helper / TG Home 的配合
+
+1. TGH 绑定 N1：TG Home → 设备 → 「📡 自动扫描 TGOS 设备」→ 扫描 → 对「网关N1」点「连接 / 确认绑定网关」。
+2. 把台灯转交给 N1：再次扫描 → 对「台灯L2」点「⤵ 转交给 N1」。
+   - N1 自己完成 join+bind（密钥只存 N1）；TGH 删除台灯直连记录，只保留 N1 一条绑定（`~/.tgh_tgos.json`）。
+   - 台灯自动出现在 TG Home 设备面板（协议 `tgos`，参数为 `gateway_ip/name/via=gateway`），预设按钮来自台灯自述 profile。
+3. 控制：TG Home 卡片 / 自由指令 / `POST /api/devices/台灯L2/control` / AI `control_complex_device("台灯L2","亮度 80%")`，全部经 N1 `/gateway/route` 按名字转发。
+4. 其他：`POST /api/web/iot/tgos/gateway/refresh` 刷新子设备；`POST /api/web/iot/tgos/gateway/remove` 移出；`POST /api/web/iot/tgos/route` 直接按名字控制；`GET /api/web/iot/tgos/devices` 返回网关 + 子设备（子设备带 `via:"gateway"`）。
+
+## 7. 已知限制 / 待办
+
+- **OLED 未接时**：只打印 `ssd1306: panel does not answer at 0x3C`，网关仍工作；若面板地址不是 0x3C 或接线不是 21/22，改 `n1_main.c` 的 `OLED_SDA/OLED_SCL/OLED_ADDR` 重新编译。
+- **天气**：OLED 目前显示时间/网络/子设备数/绑定状态；天气行尚未接入（需要选定天气源）。
+- **配网**：没有 AP 配网，改 Wi-Fi 需重新生成 NVS 并写 `0x9000`。
+- **子设备上限**：8 台；子设备必须是实现了 TGOS `/id` `/cmd` `/state` `/bind` `/unbind` + UDP 9999 的设备（台灯 L2 已实测）。
+- NVS 中保存的 Wi-Fi/绑定/子设备在重刷 app 时保留；整片擦除后需重新配网、重新绑定 N1 与转交子设备。

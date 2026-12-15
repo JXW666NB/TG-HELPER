@@ -11,6 +11,7 @@ TG HELPER v0.2.6 起随仓库附带 [`tgos-sdk/`](../../tgos-sdk/README.md)：�
 | [`docs/PORTING.md`](../../tgos-sdk/docs/PORTING.md) | 适配新芯片 / 屏幕 / 控制器 / 外设 |
 | [`docs/BUILD.md`](../../tgos-sdk/docs/BUILD.md) | 环境、脚本、构建/刷机、常见问题 |
 | [`docs/APP_DEVELOPMENT.md`](../../tgos-sdk/docs/APP_DEVELOPMENT.md) | Python 应用、资源仲裁、TGOS 设备联网与控制 |
+| [`gateways/N1/README.md`](../../tgos-sdk/gateways/N1/README.md) | 网关 N1（ESP32 经典版 + OLED）固件、配网、网关 API 与 TG Home 联调 |
 
 ## 在 TG HELPER 里
 
@@ -31,3 +32,13 @@ cd tgos-sdk
 台灯：`-Board TGOS_S3_L2`（无 `-Variant`）。刷机加 `-Flash -Port COM8`（端口按实际改）。
 
 > 发布包（`TG HELPER V0.2.6` 目录 / zip）里 `tgos-sdk/` 与 `TG_HELPER.exe` 并列；单独拿到 exe 时 SDK 也内嵌在 exe 中（`TGOS_SDK_DIR` 可覆盖定位）。
+
+## 网关 N1
+
+N1 是 TGOS 生态的局域网中枢（经典 ESP32 + SSD1306 128×64，独立 ESP-IDF 工程）：
+
+- 电脑只在 TG Home 绑定 N1；台灯 L2 等设备「转交给 N1」后由 N1 负责入网、密钥、在线检测与按名字转发；
+- TG Home → 设备 → 「📡 自动扫描 TGOS 设备」里可绑定网关、转交设备、刷新/移除子设备；
+- AI 仍用 `query_devices` / `control_complex_device(设备名, 指令)`，TGH 自动经 N1 `/gateway/route` 转发。
+
+固件、接线与配网见 [`tgos-sdk/gateways/N1/README.md`](../../tgos-sdk/gateways/N1/README.md)。

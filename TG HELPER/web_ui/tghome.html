@@ -170,12 +170,14 @@
       <button class="btn-mini" onclick="tgosList()">已绑定设备</button>
     </div>
     <div style="font-size:11px;color:var(--muted);margin-bottom:8px">
-      设备开机后会广播自己；扫描 → 连接 → 确认绑定，之后 TG Home 记住它，每次开机自动对暗号上线。
+      设备开机后会广播自己；扫描 → 连接 → 确认绑定，之后 TG Home 记住它，每次开机自动对暗号上线。<br>
+      已绑定 <b>N1 网关</b> 时，扫描到的设备可「转交给 N1」：由网关负责入网/密钥/在线检测，电脑只连 N1，靠<b>设备名</b>控制。
     </div>
+    <div id="tgosGatewayBox" style="margin-bottom:8px"></div>
     <div id="tgosListBox" style="max-height:340px;overflow:auto"></div>
     <div class="msg-bar" id="tgosMsg"></div>
   </div>
 </div>
-<script src="tghome.js?v=20261109"></script>
+<script src="tghome.js?v=20261215"></script>
 </body>
 </html>

@@ -1,0 +1,1013 @@
+/*
+ * TGOS N1 - the LAN gateway for TGOS devices (classic ESP32 + 128x64 OLED).
+ *
+ * Two roles live in this firmware:
+ *
+ *   device role   - N1 is itself a TGOS device for the PC: it announces itself on UDP 9999, answers the join
+ *                   handshake, accepts a permanent key on http://<n1>:1225/bind and re-joins on every boot using
+ *                   the stored key fingerprint.
+ *
+ *   gateway role  - N1 owns every child device (lamp, sensors...): it scans for unbound TGOS devices, adopts them
+ *                   (join + bind with a key that only N1 keeps), stores name/ip/key in NVS and exposes a small API
+ *                   so the PC only ever talks to the N1:
+ *
+ *                     GET  /gateway/devices              list children with online state
+ *                     POST /gateway/adopt  {"ip":...}     join + bind the device at that address
+ *                     POST /gateway/route  {"name":...,"cmd":"brightness=80"}  forward a command by name
+ *                     GET  /gateway/state?name=...        proxy the child's /state
+ *                     POST /gateway/remove {"name":...}   forget a child
+ *
+ * The PC keeps one binding (the N1) and never stores child IPs, ports or keys.
+ */
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "esp_log.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_http_server.h"
+#include "esp_timer.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "esp_sntp.h"
+#include "mbedtls/sha256.h"
+#include "driver/gpio.h"
+
+#include <time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
+
+#include "ssd1306.h"
+
+static const char *TAG = "n1";
+
+#define DISCOVER_PORT 9999
+#define BIND_PORT     1225
+#define N1_NAME       "网关N1"
+#define N1_KIND       "gateway"
+#define N1_FW         "N1-0.1.0"
+
+#define MAX_CHILDREN   8
+#define CHILD_NAME     32
+#define CHILD_IP       16
+#define CHILD_KEY      80
+
+#define ANNOUNCE_UNBOUND_MS 2000
+#define ANNOUNCE_BOUND_MS   5000
+#define PAIR_WINDOW_MS      120000
+#define ACCEPT_WINDOW_MS    60000
+
+/* panel pins: classic ESP32 devkit defaults (SDA 21 / SCL 22) */
+#define OLED_SDA 21
+#define OLED_SCL 22
+#define OLED_ADDR 0x3C
+
+/* ------------------------------------------------------------------ 状态 */
+
+static volatile int s_status;         /* 0 no creds, 1 connecting, 2 connected */
+static char s_ip[16] = "0.0.0.0";
+static SemaphoreHandle_t s_lock;
+
+static bool s_bound;                  /* PC bound to the N1 itself */
+static char s_key[CHILD_KEY];
+static char s_key_id[20];
+static char s_pc[64];
+static volatile int64_t s_pair_until_us;
+static volatile int64_t s_accept_until_us;
+static volatile bool s_accepted;
+
+typedef struct {
+    char name[CHILD_NAME];
+    char kind[16];
+    char ip[CHILD_IP];
+    char key[CHILD_KEY];
+    bool online;
+} child_t;
+
+static child_t s_children[MAX_CHILDREN];
+static int s_child_count;
+
+/* ------------------------------------------------------------------ 工具 */
+
+static bool nvs_read(const char *ns, const char *key, char *out, size_t len)
+{
+    nvs_handle_t h;
+    out[0] = 0;
+    if (nvs_open(ns, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    size_t n = len;
+    esp_err_t err = nvs_get_blob(h, key, out, &n);
+    nvs_close(h);
+    if (err != ESP_OK || n == 0) {
+        return false;
+    }
+    if (n > len - 1) {
+        n = len - 1;
+    }
+    out[n] = 0;
+    return true;
+}
+
+static bool nvs_write(const char *ns, const char *key, const char *val)
+{
+    nvs_handle_t h;
+    if (nvs_open(ns, NVS_READWRITE, &h) != ESP_OK) {
+        return false;
+    }
+    esp_err_t err = nvs_set_blob(h, key, val, strlen(val));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+static void key_id_of(const char *key, char *out, size_t out_len)
+{
+    unsigned char digest[32];
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    mbedtls_sha256_update(&ctx, (const unsigned char *)key, strlen(key));
+    mbedtls_sha256_finish(&ctx, digest);
+    mbedtls_sha256_free(&ctx);
+    static const char hex[] = "0123456789abcdef";
+    size_t n = (out_len - 1) / 2;
+    if (n > 16) {
+        n = 16;
+    }
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 0xF];
+    }
+    out[n * 2] = 0;
+}
+
+static void snapshot_ip(char *out, size_t len)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(out, len, "%s", s_ip);
+    xSemaphoreGive(s_lock);
+}
+
+static const char *json_get(const char *json, const char *key, char *out, size_t len)
+{
+    out[0] = 0;
+    const char *p = strstr(json, key);
+    if (p == NULL) {
+        return NULL;
+    }
+    p = strchr(p, ':');
+    if (p == NULL) {
+        return NULL;
+    }
+    p++;
+    while (*p == ' ' || *p == '"') {
+        p++;
+    }
+    size_t i = 0;
+    while (p[i] && p[i] != '"' && p[i] != ',' && p[i] != '}' && i < len - 1) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = 0;
+    return out;
+}
+
+static bool http_get_json(const char *host, int port, const char *path, char *out, size_t out_len, int timeout_s);
+static bool http_post_json(const char *host, int port, const char *path, const char *body, char *out, size_t out_len);
+
+/* ------------------------------------------------------------ 儿童设备存储 */
+
+static void children_save(void)
+{
+    char blob[1024];
+    size_t off = 0;
+    blob[0] = 0;
+    for (int i = 0; i < s_child_count; i++) {
+        off += snprintf(blob + off, sizeof(blob) - off, "%s|%s|%s|%s\n",
+                        s_children[i].name, s_children[i].kind, s_children[i].ip, s_children[i].key);
+        if (off >= sizeof(blob) - 128) {
+            break;
+        }
+    }
+    nvs_write("tgos_hub", "children", blob);
+}
+
+static void children_load(void)
+{
+    char blob[1024];
+    s_child_count = 0;
+    if (!nvs_read("tgos_hub", "children", blob, sizeof(blob))) {
+        return;
+    }
+    char *line = strtok(blob, "\n");
+    while (line != NULL && s_child_count < MAX_CHILDREN) {
+        child_t *c = &s_children[s_child_count];
+        char *p1 = strchr(line, '|');
+        if (p1 == NULL) {
+            break;
+        }
+        *p1 = 0;
+        snprintf(c->name, sizeof(c->name), "%s", line);
+        char *p2 = strchr(p1 + 1, '|');
+        if (p2 == NULL) {
+            break;
+        }
+        *p2 = 0;
+        snprintf(c->kind, sizeof(c->kind), "%s", p1 + 1);
+        char *p3 = strchr(p2 + 1, '|');
+        if (p3 == NULL) {
+            break;
+        }
+        *p3 = 0;
+        snprintf(c->ip, sizeof(c->ip), "%s", p2 + 1);
+        snprintf(c->key, sizeof(c->key), "%s", p3 + 1);
+        c->online = false;
+        s_child_count++;
+        line = strtok(NULL, "\n");
+    }
+    ESP_LOGI(TAG, "children loaded: %d", s_child_count);
+}
+
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* 就地 URL 解码：/gateway/state?name=%E5%8F%B0%E7%81%AFL2 */
+static void url_decode(char *s)
+{
+    char *d = s;
+    for (; *s; s++) {
+        if (*s == '%' && s[1] && s[2]) {
+            int hi = hex_val(s[1]), lo = hex_val(s[2]);
+            if (hi >= 0 && lo >= 0) {
+                *d++ = (char)((hi << 4) | lo);
+                s += 2;
+                continue;
+            }
+        } else if (*s == '+') {
+            *d++ = ' ';
+            continue;
+        }
+        *d++ = *s;
+    }
+    *d = 0;
+}
+
+static child_t *child_find(const char *name)
+{
+    for (int i = 0; i < s_child_count; i++) {
+        if (strcmp(s_children[i].name, name) == 0) {
+            return &s_children[i];
+        }
+    }
+    return NULL;
+}
+
+static void child_add(const char *name, const char *kind, const char *ip, const char *key)
+{
+    child_t *existing = child_find(name);
+    if (existing != NULL) {
+        snprintf(existing->ip, sizeof(existing->ip), "%s", ip);
+        snprintf(existing->key, sizeof(existing->key), "%s", key);
+        children_save();
+        return;
+    }
+    if (s_child_count >= MAX_CHILDREN) {
+        ESP_LOGW(TAG, "children full (%d), cannot add %s", MAX_CHILDREN, name);
+        return;
+    }
+    child_t *c = &s_children[s_child_count++];
+    snprintf(c->name, sizeof(c->name), "%s", name);
+    snprintf(c->kind, sizeof(c->kind), "%s", kind);
+    snprintf(c->ip, sizeof(c->ip), "%s", ip);
+    snprintf(c->key, sizeof(c->key), "%s", key);
+    c->online = true;
+    children_save();
+    ESP_LOGI(TAG, "child added: %s (%s) at %s", name, kind, ip);
+}
+
+/* ---------------------------------------------------------------- Wi-Fi */
+
+static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)data;
+    if (id == WIFI_EVENT_STA_START) {
+        s_status = 1;
+        esp_wifi_connect();
+    } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_status = 1;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        snprintf(s_ip, sizeof(s_ip), "0.0.0.0");
+        xSemaphoreGive(s_lock);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        esp_wifi_connect();
+    }
+}
+
+static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base;
+    if (id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)data;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&ev->ip_info.ip));
+        xSemaphoreGive(s_lock);
+        s_status = 2;
+        ESP_LOGI(TAG, "connected, ip %s", s_ip);
+        setenv("TZ", "CST-8", 1);
+        tzset();
+        esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+        esp_sntp_setservername(0, "ntp.aliyun.com");
+        esp_sntp_setservername(1, "cn.pool.ntp.org");
+        esp_sntp_init();
+    }
+}
+
+/* ------------------------------------------------------- HTTP 客户端（极简） */
+
+static int tcp_connect(const char *host, int port)
+{
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons((uint16_t)port);
+    dst.sin_addr.s_addr = inet_addr(host);
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        return -1;
+    }
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (connect(sock, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
+        close(sock);
+        return -1;
+    }
+    return sock;
+}
+
+static bool http_call(const char *host, int port, const char *method, const char *path,
+                      const char *body, char *out, size_t out_len)
+{
+    int sock = tcp_connect(host, port);
+    if (sock < 0) {
+        return false;
+    }
+    char req[512];
+    int n;
+    if (body != NULL) {
+        n = snprintf(req, sizeof(req),
+                     "%s %s HTTP/1.0\r\nHost: %s:%d\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %u\r\nConnection: close\r\n\r\n%s",
+                     method, path, host, port, (unsigned)strlen(body), body);
+    } else {
+        n = snprintf(req, sizeof(req),
+                     "%s %s HTTP/1.0\r\nHost: %s:%d\r\nConnection: close\r\n\r\n", method, path, host, port);
+    }
+    if (send(sock, req, (size_t)n, 0) != n) {
+        close(sock);
+        return false;
+    }
+    if (out == NULL || out_len == 0) {
+        close(sock);
+        return true;
+    }
+    size_t off = 0;
+    out[0] = 0;
+    while (off < out_len - 1) {
+        int r = recv(sock, out + off, (int)(out_len - 1 - off), 0);
+        if (r <= 0) {
+            break;
+        }
+        off += (size_t)r;
+    }
+    out[off] = 0;
+    close(sock);
+    /* strip headers */
+    char *body_start = strstr(out, "\r\n\r\n");
+    if (body_start != NULL) {
+        memmove(out, body_start + 4, strlen(body_start + 4) + 1);
+    }
+    return true;
+}
+
+static bool http_get_json(const char *host, int port, const char *path, char *out, size_t out_len, int timeout_s)
+{
+    (void)timeout_s;
+    return http_call(host, port, "GET", path, NULL, out, out_len);
+}
+
+static bool http_post_json(const char *host, int port, const char *path, const char *body, char *out, size_t out_len)
+{
+    return http_call(host, port, "POST", path, body, out, out_len);
+}
+
+/* ------------------------------------------------------- 网关动作（adopt/route） */
+
+static bool child_join_bind(const char *ip, const char *name_hint, char *out_name, size_t name_len, char *out_kind, size_t kind_len)
+{
+    char ipbuf[24];
+    snprintf(ipbuf, sizeof(ipbuf), "%s", ip);
+    /* 1) join: ask the device for its real address */
+    char ack[512];
+    char join[160];
+    snprintf(join, sizeof(join), "{\"tg_join\":1,\"pc\":\"%s\",\"nonce\":\"n1\"}", N1_NAME);
+    char real_ip[40];
+    char real_port[40];
+    snprintf(real_ip, sizeof(real_ip), "%s", ipbuf);
+    snprintf(real_port, sizeof(real_port), "%d", BIND_PORT);
+    char name[CHILD_NAME] = "";
+    char kind[16] = "lamp";
+    {
+        int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock >= 0) {
+            struct sockaddr_in to;
+            memset(&to, 0, sizeof(to));
+            to.sin_family = AF_INET;
+            to.sin_port = htons(DISCOVER_PORT);
+            to.sin_addr.s_addr = inet_addr(ipbuf);
+            sendto(sock, join, strlen(join), 0, (struct sockaddr *)&to, sizeof(to));
+            struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            struct sockaddr_in from;
+            socklen_t fl = sizeof(from);
+            int r = recvfrom(sock, ack, sizeof(ack) - 1, 0, (struct sockaddr *)&from, &fl);
+            close(sock);
+            if (r > 0) {
+                ack[r] = 0;
+                char tmp[32];
+                if (json_get(ack, "\"ip\"", tmp, sizeof(tmp)) != NULL) {
+                    snprintf(real_ip, sizeof(real_ip), "%s", tmp);
+                }
+                if (json_get(ack, "\"port\"", tmp, sizeof(tmp)) != NULL) {
+                    snprintf(real_port, sizeof(real_port), "%s", tmp);
+                }
+                if (json_get(ack, "\"name\"", name, sizeof(name)) == NULL) {
+                    name[0] = 0;
+                }
+                if (json_get(ack, "\"kind\"", kind, sizeof(kind)) == NULL) {
+                    kind[0] = 0;
+                }
+            } else {
+                ESP_LOGW(TAG, "adopt %s: no join answer", ipbuf);
+            }
+        }
+    }
+    if (name[0] == 0) {
+        snprintf(name, sizeof(name), "%s", name_hint && name_hint[0] ? name_hint : ipbuf);
+    }
+    if (kind[0] == 0) {
+        snprintf(kind, sizeof(kind), "lamp");
+    }
+    /* 2) bind with the key N1 generates and keeps */
+    char key[CHILD_KEY];
+    for (int i = 0; i < 32; i++) {
+        snprintf(key + i * 2, 3, "%02x", (unsigned)(esp_random() & 0xFF));
+    }
+    key[64] = 0;
+    char body[256];
+    snprintf(body, sizeof(body), "{\"key\":\"%s\",\"pc\":\"%s\"}", key, N1_NAME);
+    char resp[256];
+    int port = atoi(real_port);
+    if (!http_post_json(real_ip, port, "/bind", body, resp, sizeof(resp))) {
+        ESP_LOGW(TAG, "adopt %s: bind failed", real_ip);
+        return false;
+    }
+    child_add(name, kind, real_ip, key);
+    snprintf(out_name, name_len, "%s", name);
+    snprintf(out_kind, kind_len, "%s", kind);
+    return true;
+}
+
+static bool child_route(const char *name, const char *cmd, char *out, size_t out_len)
+{
+    child_t *c = child_find(name);
+    if (c == NULL) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"unknown device\"}");
+        return false;
+    }
+    char path[256];
+    char enc[160];
+    size_t j = 0;
+    for (size_t i = 0; cmd[i] && j < sizeof(enc) - 4; i++) {
+        unsigned char ch = (unsigned char)cmd[i];
+        if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            ch == '=' || ch == ',' || ch == '.' || ch == '-' || ch == '_') {
+            enc[j++] = (char)ch;
+        } else {
+            j += (size_t)snprintf(enc + j, sizeof(enc) - j, "%%%02X", ch);
+        }
+    }
+    enc[j] = 0;
+    snprintf(path, sizeof(path), "/cmd?cmd=%s", enc);
+    if (!http_get_json(c->ip, 80, path, out, out_len, 3)) {
+        c->online = false;
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"device unreachable\"}");
+        return false;
+    }
+    c->online = true;
+    return true;
+}
+
+static void child_check_online(void)
+{
+    for (int i = 0; i < s_child_count; i++) {
+        char buf[256];
+        s_children[i].online = http_get_json(s_children[i].ip, 80, "/id", buf, sizeof(buf), 2);
+    }
+}
+
+/* --------------------------------------------------------------- 广播/入职 */
+
+static void announce_once(int sock)
+{
+    char ip[16];
+    snapshot_ip(ip, sizeof(ip));
+    if (strcmp(ip, "0.0.0.0") == 0) {
+        return;
+    }
+    char buf[320];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"tgos\":1,\"kind\":\"%s\",\"name\":\"%s\",\"port\":%d,\"fw\":\"%s\",\"ip\":\"%s\","
+                     "\"caps\":[\"hub\",\"display\"],\"bound\":%d,\"key_id\":\"%s\",\"children\":%d}",
+                     N1_KIND, N1_NAME, BIND_PORT, N1_FW, ip, s_bound ? 1 : 0,
+                     s_bound ? s_key_id : "", s_child_count);
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_port = htons(DISCOVER_PORT);
+    struct sockaddr_in mask;
+    memset(&mask, 0, sizeof(mask));
+    /* broadcast on the station subnet: 255.255.255.255 is enough on a simple LAN; keep it simple */
+    to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    sendto(sock, buf, (size_t)n, 0, (struct sockaddr *)&to, sizeof(to));
+}
+
+static void handle_packet(const char *pkt, const char *from_ip, int sock, struct sockaddr_in *from)
+{
+    if (strncmp(pkt, "TGH-DISCOVER", 12) == 0 || strncmp(pkt, "TGOS-DISCOVER", 13) == 0) {
+        char reply[320];
+        char ip[16];
+        snapshot_ip(ip, sizeof(ip));
+        int n = snprintf(reply, sizeof(reply),
+                         "{\"tgos\":1,\"kind\":\"%s\",\"name\":\"%s\",\"port\":%d,\"ip\":\"%s\",\"fw\":\"%s\","
+                         "\"bound\":%d,\"key_id\":\"%s\",\"children\":%d}",
+                         N1_KIND, N1_NAME, BIND_PORT, ip, N1_FW, s_bound ? 1 : 0,
+                         s_bound ? s_key_id : "", s_child_count);
+        sendto(sock, reply, (size_t)n, 0, (struct sockaddr *)from, sizeof(*from));
+        return;
+    }
+    if (strstr(pkt, "\"tg_join\"") != NULL) {
+        char nonce[32] = "";
+        json_get(pkt, "\"nonce\"", nonce, sizeof(nonce));
+        char pc[64] = "";
+        if (json_get(pkt, "\"pc\"", pc, sizeof(pc)) != NULL && pc[0]) {
+            snprintf(s_pc, sizeof(s_pc), "%s", pc);
+        }
+        s_pair_until_us = esp_timer_get_time() + (int64_t)PAIR_WINDOW_MS * 1000;
+        char ip[16];
+        snapshot_ip(ip, sizeof(ip));
+        char reply[256];
+        int n = snprintf(reply, sizeof(reply),
+                         "{\"tg_join_ack\":1,\"ip\":\"%s\",\"port\":%d,\"name\":\"%s\",\"kind\":\"%s\",\"nonce\":\"%s\"}",
+                         ip, BIND_PORT, N1_NAME, N1_KIND, nonce);
+        sendto(sock, reply, (size_t)n, 0, (struct sockaddr *)from, sizeof(*from));
+        ESP_LOGI(TAG, "join from %s (%s)", from_ip, s_pc);
+        return;
+    }
+    if (strstr(pkt, "\"tg_accept\"") != NULL) {
+        s_accepted = true;
+        ESP_LOGI(TAG, "accepted by %s, going quiet", from_ip);
+    }
+
+    /* 子设备开机对暗号：子设备公告里带 kind/key_id；与 N1 保存的子设备密钥指纹匹配就回
+     * tg_accept，子设备随后安静下来，N1 记在线。 */
+    if (strstr(pkt, "\"kind\"") != NULL && strstr(pkt, "\"key_id\"") != NULL &&
+        strstr(pkt, "\"tg_join\"") == NULL && strstr(pkt, "\"tg_accept\"") == NULL) {
+        char name[CHILD_NAME] = "";
+        char key_id[24] = "";
+        json_get(pkt, "\"name\"", name, sizeof(name));
+        json_get(pkt, "\"key_id\"", key_id, sizeof(key_id));
+        child_t *c = name[0] ? child_find(name) : NULL;
+        if (c != NULL && key_id[0]) {
+            char expect[20] = "";
+            key_id_of(c->key, expect, sizeof(expect));
+            if (strcmp(expect, key_id) == 0) {
+                char reply[128];
+                int n = snprintf(reply, sizeof(reply),
+                                 "{\"tg_accept\":1,\"pc\":\"%s\",\"key_id\":\"%s\"}", N1_NAME, key_id);
+                sendto(sock, reply, (size_t)n, 0, (struct sockaddr *)from, sizeof(*from));
+                c->online = true;
+                ESP_LOGI(TAG, "child %s accepted (%s)", name, from_ip);
+            }
+        }
+    }
+}
+
+static void discovery_task(void *arg)
+{
+    (void)arg;
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) {
+        vTaskDelete(NULL);
+        return;
+    }
+    int on = 1;
+    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in me;
+    memset(&me, 0, sizeof(me));
+    me.sin_family = AF_INET;
+    me.sin_port = htons(DISCOVER_PORT);
+    me.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(sock, (struct sockaddr *)&me, sizeof(me)) != 0) {
+        ESP_LOGE(TAG, "discovery bind failed");
+        close(sock);
+        vTaskDelete(NULL);
+        return;
+    }
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 150000 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ESP_LOGI(TAG, "gateway up: udp/%d announce as %s", DISCOVER_PORT, N1_NAME);
+    s_accept_until_us = esp_timer_get_time() + (int64_t)ACCEPT_WINDOW_MS * 1000;
+    int64_t last = 0;
+    while (true) {
+        char pkt[512];
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        int n = recvfrom(sock, pkt, sizeof(pkt) - 1, 0, (struct sockaddr *)&from, &fl);
+        if (n > 0) {
+            pkt[n] = 0;
+            char from_ip[16];
+            snprintf(from_ip, sizeof(from_ip), "%s", inet_ntoa(from.sin_addr));
+            handle_packet(pkt, from_ip, sock, &from);
+        }
+        const int64_t now = esp_timer_get_time();
+        const bool pairing = now < s_pair_until_us;
+        const bool quiet = s_bound && s_accepted;
+        if (!pairing && !quiet) {
+            const int period = s_bound ? ANNOUNCE_BOUND_MS : ANNOUNCE_UNBOUND_MS;
+            if (now - last > (int64_t)period * 1000) {
+                last = now;
+                announce_once(sock);
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------- 绑定服务 */
+
+static esp_err_t bind_info(httpd_req_t *req)
+{
+    char ip[16];
+    snapshot_ip(ip, sizeof(ip));
+    char buf[260];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"name\":\"%s\",\"kind\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"port\":%d,"
+                     "\"bound\":%d,\"key_id\":\"%s\",\"children\":%d}",
+                     N1_NAME, N1_KIND, N1_FW, ip, BIND_PORT, s_bound ? 1 : 0, s_bound ? s_key_id : "", s_child_count);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, n);
+}
+
+static esp_err_t bind_post(httpd_req_t *req)
+{
+    char body[256];
+    int len = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (len <= 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "no body");
+    }
+    body[len] = 0;
+    char key[CHILD_KEY];
+    if (json_get(body, "\"key\"", key, sizeof(key)) == NULL || strlen(key) < 16) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "bad key");
+    }
+    snprintf(s_key, sizeof(s_key), "%s", key);
+    key_id_of(s_key, s_key_id, sizeof(s_key_id));
+    s_bound = true;
+    s_accepted = true;
+    nvs_write("tgos_lan", "key", s_key);
+    nvs_write("tgos_lan", "key_id", s_key_id);
+    nvs_write("tgos_lan", "bound", "1");
+    char pc[64] = "";
+    if (json_get(body, "\"pc\"", pc, sizeof(pc)) != NULL && pc[0]) {
+        snprintf(s_pc, sizeof(s_pc), "%s", pc);
+        nvs_write("tgos_lan", "pc", s_pc);
+    }
+    ESP_LOGI(TAG, "bound by '%s', key_id %s", s_pc, s_key_id);
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf), "{\"ok\":1,\"bound\":1,\"key_id\":\"%s\",\"name\":\"%s\"}", s_key_id, N1_NAME);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, n);
+}
+
+static esp_err_t unbind_post(httpd_req_t *req)
+{
+    s_bound = false;
+    s_accepted = false;
+    s_key[0] = 0;
+    s_key_id[0] = 0;
+    nvs_write("tgos_lan", "bound", "0");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":1,\"bound\":0}");
+}
+
+static void start_bind_server(void)
+{
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    const httpd_config_t defaults = HTTPD_DEFAULT_CONFIG();
+    cfg.stack_size = 8192;
+    cfg.server_port = BIND_PORT;
+    cfg.ctrl_port = defaults.ctrl_port + 1;
+    cfg.lru_purge_enable = true;
+    httpd_handle_t srv = NULL;
+    if (httpd_start(&srv, &cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "bind server failed");
+        return;
+    }
+    static const httpd_uri_t u_info = { .uri = "/info", .method = HTTP_GET, .handler = bind_info };
+    static const httpd_uri_t u_bind = { .uri = "/bind", .method = HTTP_POST, .handler = bind_post };
+    static const httpd_uri_t u_unbind = { .uri = "/unbind", .method = HTTP_POST, .handler = unbind_post };
+    httpd_register_uri_handler(srv, &u_info);
+    httpd_register_uri_handler(srv, &u_bind);
+    httpd_register_uri_handler(srv, &u_unbind);
+    ESP_LOGI(TAG, "bind server on :%d", BIND_PORT);
+}
+
+/* -------------------------------------------------------------- 网关接口 */
+
+static esp_err_t gw_devices(httpd_req_t *req)
+{
+    child_check_online();
+    char *buf = malloc(2048);
+    if (buf == NULL) {
+        return httpd_resp_sendstr(req, "{\"ok\":0}");
+    }
+    int n = snprintf(buf, 2048, "{\"ok\":1,\"count\":%d,\"devices\":[", s_child_count);
+    for (int i = 0; i < s_child_count && n < 1900; i++) {
+        n += snprintf(buf + n, (size_t)(2048 - n),
+                      "%s{\"name\":\"%s\",\"kind\":\"%s\",\"ip\":\"%s\",\"online\":%s,\"key_id\":\"%s\"}",
+                      i ? "," : "", s_children[i].name, s_children[i].kind, s_children[i].ip,
+                      s_children[i].online ? "true" : "false",
+                      "");
+    }
+    n += snprintf(buf + n, (size_t)(2048 - n), "]}");
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, buf, n);
+    free(buf);
+    return err;
+}
+
+static char *recv_body(httpd_req_t *req, char *buf, size_t len)
+{
+    int r = httpd_req_recv(req, buf, len - 1);
+    if (r <= 0) {
+        return NULL;
+    }
+    buf[r] = 0;
+    return buf;
+}
+
+static esp_err_t gw_adopt(httpd_req_t *req)
+{
+    char body[256];
+    if (recv_body(req, body, sizeof(body)) == NULL) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "no body");
+    }
+    char ip[16];
+    if (json_get(body, "\"ip\"", ip, sizeof(ip)) == NULL || ip[0] == 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "no ip");
+    }
+    char name_hint[CHILD_NAME] = "";
+    json_get(body, "\"name\"", name_hint, sizeof(name_hint));
+    char name[CHILD_NAME];
+    char kind[16];
+    if (!child_join_bind(ip, name_hint, name, sizeof(name), kind, sizeof(kind))) {
+        httpd_resp_set_status(req, "502 Bad Gateway");
+        return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"adopt failed\"}");
+    }
+    char out[192];
+    int n = snprintf(out, sizeof(out), "{\"ok\":1,\"name\":\"%s\",\"kind\":\"%s\",\"ip\":\"%s\"}", name, kind, ip);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out, n);
+}
+
+static esp_err_t gw_route(httpd_req_t *req)
+{
+    char body[512];
+    if (recv_body(req, body, sizeof(body)) == NULL) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "no body");
+    }
+    char name[CHILD_NAME];
+    char cmd[160];
+    if (json_get(body, "\"name\"", name, sizeof(name)) == NULL ||
+        json_get(body, "\"cmd\"", cmd, sizeof(cmd)) == NULL) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "need name and cmd");
+    }
+    char out[256];
+    bool ok = child_route(name, cmd, out, sizeof(out));
+    httpd_resp_set_status(req, ok ? "200 OK" : "502 Bad Gateway");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out, strlen(out));
+}
+
+static esp_err_t gw_state(httpd_req_t *req)
+{
+    char query[128];
+    char name[CHILD_NAME] = "";
+    char out[256] = "{\"ok\":0,\"error\":\"need name\"}";
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "name", name, sizeof(name)) == ESP_OK) {
+            url_decode(name);
+        }
+    }
+    child_t *c = child_find(name);
+    if (c != NULL) {
+        if (http_get_json(c->ip, 80, "/state", out, sizeof(out), 3)) {
+            c->online = true;
+        } else {
+            c->online = false;
+            snprintf(out, sizeof(out), "{\"ok\":0,\"error\":\"device unreachable\"}");
+        }
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out, strlen(out));
+}
+
+static esp_err_t gw_remove(httpd_req_t *req)
+{
+    char body[256];
+    if (recv_body(req, body, sizeof(body)) == NULL) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "no body");
+    }
+    char name[CHILD_NAME];
+    if (json_get(body, "\"name\"", name, sizeof(name)) == NULL) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "need name");
+    }
+    for (int i = 0; i < s_child_count; i++) {
+        if (strcmp(s_children[i].name, name) == 0) {
+            /* 真正解绑：让子设备清掉密钥并恢复广播（失败也照样从网关注册表移除） */
+            char resp[128];
+            http_post_json(s_children[i].ip, BIND_PORT, "/unbind", "{}", resp, sizeof(resp));
+            for (int j = i; j < s_child_count - 1; j++) {
+                s_children[j] = s_children[j + 1];
+            }
+            s_child_count--;
+            children_save();
+            break;
+        }
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":1}");
+}
+
+static esp_err_t gw_id(httpd_req_t *req)
+{
+    char ip[16];
+    snapshot_ip(ip, sizeof(ip));
+    char buf[220];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"name\":\"%s\",\"kind\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"port\":%d,"
+                     "\"bound\":%d,\"key_id\":\"%s\",\"children\":%d}",
+                     N1_NAME, N1_KIND, N1_FW, ip, BIND_PORT, s_bound ? 1 : 0, s_bound ? s_key_id : "", s_child_count);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, n);
+}
+
+static void start_gateway_http(void)
+{
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    /* /gateway/adopt 内嵌 join+bind 的 HTTP 客户端（约 2KB 缓冲区），默认 httpd 栈
+     * (4KB) 会栈溢出并复位；给足 10KB。 */
+    cfg.stack_size = 10240;
+    cfg.lru_purge_enable = true;
+    httpd_handle_t srv = NULL;
+    if (httpd_start(&srv, &cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "gateway http failed");
+        return;
+    }
+    static const httpd_uri_t u_id = { .uri = "/id", .method = HTTP_GET, .handler = gw_id };
+    static const httpd_uri_t u_devs = { .uri = "/gateway/devices", .method = HTTP_GET, .handler = gw_devices };
+    static const httpd_uri_t u_adopt = { .uri = "/gateway/adopt", .method = HTTP_POST, .handler = gw_adopt };
+    static const httpd_uri_t u_route = { .uri = "/gateway/route", .method = HTTP_POST, .handler = gw_route };
+    static const httpd_uri_t u_state = { .uri = "/gateway/state", .method = HTTP_GET, .handler = gw_state };
+    static const httpd_uri_t u_remove = { .uri = "/gateway/remove", .method = HTTP_POST, .handler = gw_remove };
+    httpd_register_uri_handler(srv, &u_id);
+    httpd_register_uri_handler(srv, &u_devs);
+    httpd_register_uri_handler(srv, &u_adopt);
+    httpd_register_uri_handler(srv, &u_route);
+    httpd_register_uri_handler(srv, &u_state);
+    httpd_register_uri_handler(srv, &u_remove);
+    ESP_LOGI(TAG, "gateway http on :80 (/gateway/devices /adopt /route /state /remove)");
+}
+
+/* ------------------------------------------------------------------ OLED */
+
+static void oled_task(void *arg)
+{
+    (void)arg;
+    if (!ssd1306_init(OLED_SDA, OLED_SCL, OLED_ADDR)) {
+        ESP_LOGW(TAG, "no OLED, gateway still running");
+        vTaskDelete(NULL);
+        return;
+    }
+    while (true) {
+        char line[40];
+        ssd1306_clear();
+        ssd1306_text(0, "TGOS N1");
+        char ip[16];
+        snapshot_ip(ip, sizeof(ip));
+        snprintf(line, sizeof(line), "%s %s", s_status >= 2 ? "WiFi" : "wifi", s_status >= 2 ? ip : "connecting");
+        ssd1306_text(1, line);
+        snprintf(line, sizeof(line), "children: %d", s_child_count);
+        ssd1306_text(3, line);
+        snprintf(line, sizeof(line), "%s", s_bound ? "bound to TG Home" : "waiting for PC");
+        ssd1306_text(4, line);
+        const time_t now = time(NULL);
+        if (now > 1600000000) {
+            struct tm tm_local;
+            localtime_r(&now, &tm_local);
+            snprintf(line, sizeof(line), "%04d/%02d/%02d %02d:%02d",
+                     tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
+                     tm_local.tm_hour, tm_local.tm_min);
+            ssd1306_text(6, line);
+        }
+        ssd1306_flush();
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+/* ------------------------------------------------------------------ main */
+
+void app_main(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+    s_lock = xSemaphoreCreateMutex();
+    children_load();
+    char v[8];
+    s_bound = nvs_read("tgos_lan", "bound", v, sizeof(v)) && v[0] == '1';
+    if (s_bound) {
+        nvs_read("tgos_lan", "key", s_key, sizeof(s_key));
+        nvs_read("tgos_lan", "key_id", s_key_id, sizeof(s_key_id));
+        nvs_read("tgos_lan", "pc", s_pc, sizeof(s_pc));
+        if (s_key_id[0] == 0 && s_key[0]) {
+            key_id_of(s_key, s_key_id, sizeof(s_key_id));
+        }
+    }
+    ESP_LOGI(TAG, "TGOS N1 %s, %s, %d children", N1_FW, s_bound ? "bound" : "unbound", s_child_count);
+
+    char ssid[33], pass[65];
+    if (!nvs_read("tgos_lan", "ssid", ssid, sizeof(ssid))) {
+        ESP_LOGW(TAG, "no wifi credentials in NVS namespace tgos_lan (ssid/pass)");
+        return;
+    }
+    nvs_read("tgos_lan", "pass", pass, sizeof(pass));
+
+    esp_netif_init();
+    esp_event_loop_create_default();
+    esp_netif_create_default_wifi_sta();
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    esp_wifi_init(&init);
+    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL, NULL);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_ip_event, NULL, NULL);
+    wifi_config_t wc;
+    memset(&wc, 0, sizeof(wc));
+    size_t n = strlen(ssid);
+    if (n > sizeof(wc.sta.ssid)) n = sizeof(wc.sta.ssid);
+    memcpy(wc.sta.ssid, ssid, n);
+    n = strlen(pass);
+    if (n > sizeof(wc.sta.password)) n = sizeof(wc.sta.password);
+    memcpy(wc.sta.password, pass, n);
+    wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_wifi_set_config(WIFI_IF_STA, &wc);
+    esp_wifi_start();
+
+    start_gateway_http();
+    start_bind_server();
+    xTaskCreate(discovery_task, "n1_disc", 5120, NULL, 4, NULL);
+    xTaskCreate(oled_task, "n1_oled", 3072, NULL, 2, NULL);
+}

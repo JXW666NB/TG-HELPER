@@ -532,12 +532,36 @@ async function init(){
 init();
 
 
-// ═══════════ TGOS 设备（自动扫描 / 入网 / 绑定 / 控制） ═══════════
+// ═══════════ TGOS 设备（自动扫描 / 入网 / 绑定 / 网关 N1 / 控制） ═══════════
+let _tgosGateways = [];
+
 function tgosOpen(){
   $('ovTgos').classList.add('show');
   $('tgosListBox').innerHTML='';
   $('tgosMsg').textContent='';
+  tgosRefreshGateways();
   tgosScan();
+}
+async function tgosRefreshGateways(){
+  try{
+    const r=await api('/api/web/iot/tgos/devices');
+    const list=(r.success&&r.data&&r.data.devices)||[];
+    _tgosGateways=list.filter(d=>d.kind==='gateway');
+    const box=$('tgosGatewayBox');
+    if(!box) return;
+    if(!_tgosGateways.length){
+      box.innerHTML='<div style="font-size:11.5px;color:var(--muted);border:1px dashed var(--line,#444);border-radius:8px;padding:6px 8px">未绑定 N1 网关：先绑定扫描到的网关，之后扫描到的其他设备可以「转交给 N1」统一管理。</div>';
+      return;
+    }
+    box.innerHTML=_tgosGateways.map(g=>'<div style="border:1px solid var(--line,#333);border-radius:8px;padding:6px 8px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px">'
+      + '<div><b>🌐 '+escapeHtml(g.name||g.ip)+'</b> <span style="font-size:11px;color:var(--muted)">'+escapeHtml(g.ip)+' · '+(g.online?'在线':'离线')+' · 子设备 '+(g.children_count||0)+'</span></div>'
+      + '<div><button class="btn-mini" onclick="tgosGatewayRefresh(\''+escAttr(g.ip)+'\')">🔄 刷新子设备</button></div></div>').join('');
+  }catch(e){}
+}
+function _tgosLampBtns(gwIp, name){
+  const a=escAttr(gwIp), n=escAttr(name);
+  const mk=(lab,cmd)=>'<button class="btn-mini" onclick="tgosRoute(\''+a+'\',\''+n+'\',\''+escAttr(cmd)+'\')">'+lab+'</button>';
+  return mk('开','on')+mk('关','off')+mk('亮度80','brightness=80')+mk('亮度40','brightness=40')+mk('抬头','angle=60')+mk('低头','angle=180');
 }
 function _tgosRow(d, mode){
   const ip=d.ip||'';
@@ -546,33 +570,66 @@ function _tgosRow(d, mode){
   const bound=(d.bound===1||d.bound===true||d.known===true);
   const online=(d.online===true);
   const keyOk=(d.key_ok===true);
+  const via=(d.via==='gateway');
+  const gwIp=d.gateway_ip||'';
+  const gws=_tgosGateways||[];
+  const primaryGw=gws[0]||null;
+  const inGateway = via || !!(primaryGw && Array.isArray(primaryGw.children) && primaryGw.children.some(c=>(c.ip===ip)||(c.name===name)));
   let badge='';
   if(mode==='scan'){
-    badge = bound ? '<span style="color:#3ba55d">已绑定'+(d.key_ok?' · 密钥匹配':' · 密钥不匹配')+'</span>'
-                  : '<span style="color:#faa61a">未绑定</span>';
+    if(kind==='gateway'){
+      badge = bound ? '<span style="color:#3ba55d">已绑定网关</span>' : '<span style="color:#faa61a">未绑定网关</span>';
+    } else if(inGateway){
+      badge = '<span style="color:#3ba55d">已在 N1 旗下</span>';
+    } else {
+      badge = bound ? '<span style="color:#3ba55d">已绑定'+(d.key_ok?' · 密钥匹配':' · 密钥不匹配')+'</span>'
+                    : '<span style="color:#faa61a">未绑定</span>';
+    }
   } else {
     badge = online ? '<span style="color:#3ba55d">● 在线</span>' : '<span style="color:#ed4245">● 离线</span>';
-    if(online) badge += keyOk ? ' <span style="color:#3ba55d">· 密钥正确</span>' : ' <span style="color:#faa61a">· 密钥异常</span>';
+    if(online && kind!=='gateway') badge += keyOk ? ' <span style="color:#3ba55d">· 密钥正确</span>' : ' <span style="color:#faa61a">· 密钥异常</span>';
   }
-  const btns = mode==='scan'
-    ? ((bound ? '' : '<button class="btn-mini" onclick="tgosJoin(\''+ip+'\')">连接</button>') +
-       (bound ? '' : '<button class="btn-mini" onclick="tgosBind(\''+ip+'\')">确认绑定</button>'))
-    : ((d.profile && Array.isArray(d.profile.controls) && d.profile.controls.length
-        ? d.profile.controls.map(c => {
-            const nm = escapeHtml(String(c.name || c.cmd || ''));
-            const cmd = String(c.cmd || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-            return '<button class="btn-mini" onclick="tgosCmd(\'' + ip + '\',\'' + cmd + '\')">' + nm + '</button>';
-          }).join('')
-        : ('<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'on\')">开</button>'+
-           '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'off\')">关</button>'+
-           '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'brightness=80\')">亮度80</button>'+
-           '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'brightness=40\')">亮度40</button>'+
-           '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'angle=60\')">抬头</button>'+
-           '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'angle=180\')">低头</button>'))
-       + '<button class="btn-mini" onclick="tgosUnbind(\''+ip+'\')">解绑</button>');
+  let btns='';
+  if(mode==='scan'){
+    if(kind==='gateway'){
+      if(!bound) btns += '<button class="btn-mini" onclick="tgosJoin(\''+ip+'\')">连接</button>'
+                       + '<button class="btn-mini" onclick="tgosBind(\''+ip+'\')">确认绑定网关</button>';
+    } else if(inGateway){
+      btns = '<span style="font-size:11px;color:#3ba55d">由 N1 管理，无需电脑绑定</span>';
+    } else if(primaryGw){
+      if(primaryGw.ip!==ip) btns += '<button class="btn-mini" onclick="tgosAdopt(\''+escAttr(primaryGw.ip)+'\',\''+escAttr(ip)+'\')">⤵ 转交给 N1</button>';
+      if(!bound) btns += '<button class="btn-mini" onclick="tgosBind(\''+escAttr(ip)+'\')">直接绑定电脑</button>';
+    } else {
+      if(!bound) btns += '<button class="btn-mini" onclick="tgosJoin(\''+ip+'\')">连接</button>'
+                       + '<button class="btn-mini" onclick="tgosBind(\''+ip+'\')">确认绑定</button>';
+    }
+  } else {
+    if(kind==='gateway'){
+      btns += '<button class="btn-mini" onclick="tgosGatewayRefresh(\''+escAttr(ip)+'\')">🔄 刷新子设备</button>'
+            + '<button class="btn-mini" onclick="tgosUnbind(\''+escAttr(ip)+'\')">解绑网关</button>';
+    } else if(via){
+      btns += _tgosLampBtns(gwIp, name)
+            + '<button class="btn-mini" onclick="tgosGatewayRemove(\''+escAttr(gwIp)+'\',\''+escAttr(name)+'\')">移出网关</button>';
+    } else if(d.profile && Array.isArray(d.profile.controls) && d.profile.controls.length){
+      btns += d.profile.controls.map(c=>{
+        const nm = escapeHtml(String(c.name || c.cmd || ''));
+        const cmd = String(c.cmd || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        return '<button class="btn-mini" onclick="tgosCmd(\'' + ip + '\',\'' + cmd + '\')">' + nm + '</button>';
+      }).join('') + '<button class="btn-mini" onclick="tgosUnbind(\''+ip+'\')">解绑</button>';
+    } else {
+      btns += '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'on\')">开</button>'
+            + '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'off\')">关</button>'
+            + '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'brightness=80\')">亮度80</button>'
+            + '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'brightness=40\')">亮度40</button>'
+            + '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'angle=60\')">抬头</button>'
+            + '<button class="btn-mini" onclick="tgosCmd(\''+ip+'\',\'angle=180\')">低头</button>'
+            + '<button class="btn-mini" onclick="tgosUnbind(\''+ip+'\')">解绑</button>';
+    }
+  }
+  const sub = kind + ' · ' + ip + (d.fw?(' · '+d.fw):'') + (d.gateway_name?(' · 经网关 '+d.gateway_name):'');
   return '<div style="border:1px solid var(--line,#333);border-radius:8px;padding:8px;margin-bottom:8px">'
     + '<div style="display:flex;justify-content:space-between;align-items:center">'
-    +   '<div><b>'+name+'</b> <span style="font-size:11px;color:var(--muted)">'+kind+' · '+ip+(d.fw?(' · '+d.fw):'')+'</span></div>'
+    +   '<div><b>'+escapeHtml(name)+'</b> <span style="font-size:11px;color:var(--muted)">'+escapeHtml(sub)+'</span></div>'
     +   '<div style="font-size:11px">'+badge+'</div>'
     + '</div>'
     + '<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px">'+btns+'</div>'
@@ -582,6 +639,7 @@ function _tgosRow(d, mode){
 async function tgosScan(){
   $('tgosMsg').textContent='扫描中…';
   $('tgosListBox').innerHTML='';
+  await tgosRefreshGateways();
   const r=await api('/api/web/iot/tgos/scan');
   if(!r.success){ $('tgosMsg').textContent=r.error||'扫描失败'; return; }
   const list=(r.data&&r.data.devices)||[];
@@ -593,8 +651,10 @@ async function tgosList(){
   const r=await api('/api/web/iot/tgos/devices');
   if(!r.success){ $('tgosMsg').textContent=r.error||'读取失败'; return; }
   const list=(r.data&&r.data.devices)||[];
+  _tgosGateways=list.filter(d=>d.kind==='gateway');
   if(!list.length){ $('tgosMsg').textContent='还没有绑定的 TGOS 设备'; $('tgosListBox').innerHTML=''; return; }
-  $('tgosMsg').textContent='已绑定 '+list.length+' 台';
+  const gwCount=_tgosGateways.length;
+  $('tgosMsg').textContent='已绑定 '+list.length+' 项'+(gwCount?('（含 '+gwCount+' 个网关）'):'');
   $('tgosListBox').innerHTML=list.map(d=>_tgosRow(d,'bound')).join('');
 }
 async function tgosJoin(ip){
@@ -611,7 +671,9 @@ async function tgosBind(ip){
   const r=await api('/api/web/iot/tgos/bind',{method:'POST',body:JSON.stringify({ip})});
   if(!r.success){ $('tgosMsg').textContent=r.error||'绑定失败'; return; }
   $('tgosMsg').textContent='✅ 绑定成功，key_id='+((r.data&&r.data.key_id)||'');
+  await tgosRefreshGateways();
   tgosList();
+  if(typeof loadDevices==='function') loadDevices();
 }
 async function tgosCmd(ip,cmd){
   const r=await api('/api/web/iot/tgos/cmd',{method:'POST',body:JSON.stringify({ip,cmd})});
@@ -620,9 +682,49 @@ async function tgosCmd(ip,cmd){
   if(box) box.textContent=txt;
   $('tgosMsg').textContent=txt;
 }
+async function tgosRoute(gwIp,name,cmd){
+  $('tgosMsg').textContent='经网关发送 '+cmd+' → '+name+'…';
+  const r=await api('/api/web/iot/tgos/route',{method:'POST',body:JSON.stringify({gateway_ip:gwIp,name,cmd})});
+  const txt=r.success?('已发送 '+cmd+' → '+JSON.stringify(r.data||{})):(r.error||'失败');
+  $('tgosMsg').textContent=txt;
+  if(typeof loadDashboard==='function') loadDashboard();
+}
+async function tgosAdopt(gwIp,ip){
+  if(!confirm('把设备 '+ip+' 转交给网关 N1 管理？\n由 N1 负责入网/绑定/保管密钥，电脑之后只通过 N1 按名字控制它。')) return;
+  $('tgosMsg').textContent='N1 正在接管 '+ip+'…';
+  const r=await api('/api/web/iot/tgos/adopt',{method:'POST',body:JSON.stringify({gateway_ip:gwIp,ip})});
+  if(!r.success){ $('tgosMsg').textContent=r.error||'转移失败'; return; }
+  const d=r.data||{};
+  $('tgosMsg').textContent='✅ '+(d.name||ip)+' 已转交给 N1';
+  await tgosRefreshGateways();
+  await tgosList();
+  if(typeof loadDevices==='function') loadDevices();
+  if(typeof loadDashboard==='function') loadDashboard();
+}
+async function tgosGatewayRefresh(gwIp){
+  $('tgosMsg').textContent='正在刷新 N1 子设备…';
+  const r=await api('/api/web/iot/tgos/gateway/refresh',{method:'POST',body:JSON.stringify({gateway_ip:gwIp})});
+  if(!r.success){ $('tgosMsg').textContent=r.error||'刷新失败'; return; }
+  const n=((r.data&&r.data.devices)||[]).length;
+  $('tgosMsg').textContent='✅ 网关已刷新，下挂 '+n+' 台设备';
+  await tgosRefreshGateways();
+  await tgosList();
+  if(typeof loadDevices==='function') loadDevices();
+}
+async function tgosGatewayRemove(gwIp,name){
+  if(!confirm('从网关 N1 移除子设备「'+name+'」？（设备会恢复广播，可重新绑定）')) return;
+  const r=await api('/api/web/iot/tgos/gateway/remove',{method:'POST',body:JSON.stringify({gateway_ip:gwIp,name})});
+  if(!r.success){ $('tgosMsg').textContent=r.error||'移除失败'; return; }
+  $('tgosMsg').textContent='已移出网关：'+name;
+  await tgosRefreshGateways();
+  await tgosList();
+  if(typeof loadDevices==='function') loadDevices();
+}
 async function tgosUnbind(ip){
   if(!confirm('解绑设备 '+ip+'？（设备会恢复广播，可重新绑定）')) return;
   const r=await api('/api/web/iot/tgos/unbind',{method:'POST',body:JSON.stringify({ip})});
   $('tgosMsg').textContent=r.success?'已解绑':'解绑失败';
+  await tgosRefreshGateways();
   tgosList();
+  if(typeof loadDevices==='function') loadDevices();
 }

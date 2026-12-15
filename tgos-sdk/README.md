@@ -20,15 +20,19 @@ ESP-IDF 提供实时任务、驱动、Wi-Fi/BLE、协议栈、OTA 与硬件加�
 | 应用规范 | Python APP（`/sd/Apps/<id>/app.py`）与原生页规范 | `framework/TGOS_APP_DESIGN.md`、`docs/APP_DEVELOPMENT.md` |
 | 构建脚本 | 拉取/覆盖/构建/刷机（Windows PowerShell） | `tools/` |
 | 适配模板 | 新板级目录模板（屏幕/引脚/分区/Kconfig） | `examples/boards/TGOS_TEMPLATE/` |
+| 网关 N1（ESP32 经典版） | 独立 ESP-IDF 工程：UDP 发现/绑定、子设备注册表、`/gateway/*`、SSD1306 OLED | `gateways/N1/` |
 
-## 2. 已提供的参考设备（两套不同芯片 / 屏幕 / 外设，均按同一框架构建）
+## 2. 已提供的参考设备（三套不同芯片 / 屏幕 / 外设）
 
 | 参考设备 | 芯片 | 无线 | 屏幕 | 主要外设 | 板级目录 |
 |---|---|---|---|---|---|
 | **TG GLASS ULTRA 智能眼镜** | ESP32-P4 | ESP32-C5（ESP-Hosted over SDIO） | 0.96" ST7735S，160×80 | ES8311 音频、OV5647 摄像头、PAJ7620 手势 + MPU6050、SD 卡、32 MB PSRAM / 32 MB Flash | `ports/esp32/boards/TGOS_P4`（变体 `C5_WIFI`） |
 | **TG 智能台灯 L2** | ESP32-S3 | 片上 Wi-Fi | 1.8" ST7735S，160×128 | MAX98357A + INMP441、WS2812、舵机、编码器按键 | `ports/esp32/boards/TGOS_S3_L2` |
+| **TG 智能网关 N1** | ESP32 经典版（D0WD-V3，4MB） | 片上 Wi-Fi | 0.96" SSD1306 OLED，128×64（I²C） | 无（纯网关 + OLED 状态屏） | `gateways/N1/`（独立 ESP-IDF 工程，不跑 MicroPython） |
 
 两者共用同一套 usermod：`TGOS_BOARD=L2` 时裁剪掉 P4 专用的摄像头/编码/C5-Hosted 组件，只保留显示、音频、设备管理、LAN 等核心（见 `usermod/micropython.cmake` 与 `tg_board/micropython_l2.cmake`）。
+
+N1 是**独立 ESP-IDF 工程**（`gateways/N1/`）：只负责 TGOS 局域网发现/绑定、子设备注册表与按名字转发、OLED 状态显示；不依赖 MicroPython。TGH 绑定 N1 后只保留这一条网关绑定，台灯等子设备由 N1 接管（入网/密钥/在线检测），TG Home 与 AI 只需按设备名控制 —— 详见 [`gateways/N1/README.md`](gateways/N1/README.md)。
 
 ## 3. 快速开始
 
@@ -100,6 +104,7 @@ tgos-sdk/
 │  └─ tools/                 TGOS 开发/演示工具（apps、btprobe、c5fw、tgp_pack…）
 ├─ docs/                     架构、构建、移植、应用开发文档
 ├─ tools/                    setup.ps1 / apply-overlay.ps1 / build.ps1 / prebuilt/mpy-cross.exe
+├─ gateways/N1/              网关 N1（ESP32 经典版 + SSD1306，独立 ESP-IDF 工程）
 └─ examples/boards/TGOS_TEMPLATE/  新设备板级配置模板
 ```
 

@@ -350,7 +350,7 @@ class IOTManager:
             elif dev.protocol == 'mqtt':
                 result = self._send_mqtt(dev.params.get('topic'), raw_msg, dev.params)
             elif dev.protocol == 'tgos':
-                result = self._send_tgos(dev.params.get('ip'), raw_msg)
+                result = self._send_tgos(dev.params, raw_msg)
             else:
                 result = f"错误：不支持的协议 '{dev.protocol}'"
             # 记录日志
@@ -385,11 +385,16 @@ class IOTManager:
         except Exception as e:
             return f"serial failed on {port}: {e}"
 
-    def _send_tgos(self, ip, msg):
-        """TGOS 设备：通过 TGH 的 TGOS 通道（tgos_hub.command）发送设备自述协议里的指令。"""
+    def _send_tgos(self, params, msg):
+        """TGOS 设备：直连设备走 /cmd；网关子设备按名字经 N1 /gateway/route 转发。"""
         try:
             import tgos_hub
-            res = tgos_hub.command(str(ip), msg)
+            if isinstance(params, dict) and params.get("via") == "gateway":
+                res = tgos_hub.gateway_route(params.get("gateway_ip"), params.get("name"), msg)
+            elif isinstance(params, dict):
+                res = tgos_hub.command(str(params.get("ip")), msg)
+            else:
+                res = tgos_hub.command(str(params), msg)
             if isinstance(res, dict) and res.get("ok"):
                 return "TGOS 已执行 %s -> %s" % (msg, json.dumps(res, ensure_ascii=False))
             return "TGOS 发送失败: %s" % str(res)[:160]
