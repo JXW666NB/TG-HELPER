@@ -691,7 +691,7 @@ static void render_devices(fb_t fb, const n1_ui_state_t *st, int64_t ms)
     (void)ms;
     fb_clear(fb);
     char cnt[16];
-    snprintf(cnt, sizeof(cnt), "%d/%d", st->children_online, st->children_count);
+    snprintf(cnt, sizeof(cnt), "%d 台", st->children_count);
     page_header(fb, "设备", cnt, PAGE_DEVICES);
     int total = st->children_count;
     if (total <= 0) {
@@ -709,13 +709,30 @@ static void render_devices(fb_t fb, const n1_ui_state_t *st, int64_t ms)
             char label[64];
             fb_rect(fb, 2, y, 124, 13, true);
             child_label(label, sizeof(label), st, i);
-            if (st->children[i].online) {
+            if (st->children[i].generic) {
+                /* 通用 JSON 设备：不探测在线，用实心方块 + 协议名区分 */
+                fb_rrect_fill(fb, 6, y + 4, 5, 5, 1, true);
+            } else if (st->children[i].online) {
                 fb_circle(fb, 8.0f, (float)y + 6.5f, 2.1f, true, true);
             } else {
                 fb_circle(fb, 8.0f, (float)y + 6.5f, 2.0f, true, false);
             }
             mixed_text(fb, 15, y + 1, label, 12, true, 78);
-            mixed_right(fb, 122, y + 1, st->children[i].online ? "在线" : "离线", 12, true);
+            const char *status = st->children[i].online ? "在线" : "离线";
+            if (st->children[i].generic) {
+                if (strcmp(st->children[i].proto, "serial") == 0) {
+                    status = "串口";
+                } else if (strcmp(st->children[i].proto, "udp") == 0) {
+                    status = "UDP";
+                } else if (strcmp(st->children[i].proto, "tcp") == 0) {
+                    status = "TCP";
+                } else if (strcmp(st->children[i].proto, "mqtt") == 0) {
+                    status = "MQTT";
+                } else {
+                    status = "N1";
+                }
+            }
+            mixed_right(fb, 122, y + 1, status, 12, true);
         }
     }
     top_dots(fb, PAGE_DEVICES, 7.5f);

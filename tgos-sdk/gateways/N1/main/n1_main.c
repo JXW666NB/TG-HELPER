@@ -53,7 +53,7 @@ static const char *TAG = "n1";
 #define BIND_PORT     1225
 #define N1_NAME       "网关N1"
 #define N1_KIND       "gateway"
-#define N1_FW         "N1-0.5.1"
+#define N1_FW         "N1-0.5.2"
 
 #define MAX_CHILDREN   8
 #define CHILD_NAME     32
@@ -1628,24 +1628,35 @@ void n1_ui_snapshot(n1_ui_state_t *out)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     snprintf(out->ip, sizeof(out->ip), "%s", s_ip);
     out->bound = s_bound;
-    out->children_count = s_child_count;
-    int n = s_child_count;
-    if (n > N1_UI_MAX_CHILDREN) {
-        n = N1_UI_MAX_CHILDREN;
-    }
+    out->children_count = s_child_count + s_json_count;
     int online = 0;
-    for (int i = 0; i < n; i++) {
-        snprintf(out->children[i].name, sizeof(out->children[i].name), "%s", s_children[i].name);
-        snprintf(out->children[i].kind, sizeof(out->children[i].kind), "%s", s_children[i].kind);
-        out->children[i].online = s_children[i].online;
+    for (int i = 0; i < s_child_count; i++) {
         if (s_children[i].online) {
             online++;
         }
     }
-    for (int i = n; i < s_child_count && i < MAX_CHILDREN; i++) {
-        if (s_children[i].online) {
-            online++;
+    int n = 0;
+    for (int i = 0; i < s_child_count && n < N1_UI_MAX_CHILDREN; i++) {
+        n1_ui_child_t *dst = &out->children[n++];
+        snprintf(dst->name, sizeof(dst->name), "%s", s_children[i].name);
+        snprintf(dst->kind, sizeof(dst->kind), "%s", s_children[i].kind);
+        dst->online = s_children[i].online;
+        dst->generic = false;
+        dst->proto[0] = 0;
+    }
+    /* 迁移到 N1 的通用 JSON 设备也列在 OLED 设备页（无在线探测；右侧显示传输协议） */
+    for (int i = 0; i < s_json_count && n < N1_UI_MAX_CHILDREN; i++) {
+        if (!s_json_devs[i].used) {
+            continue;
         }
+        n1_ui_child_t *dst = &out->children[n++];
+        snprintf(dst->name, sizeof(dst->name), "%s", s_json_devs[i].name);
+        char proto[12] = "";
+        json_get(s_json_devs[i].cfg, "\"protocol\"", proto, sizeof(proto));
+        snprintf(dst->kind, sizeof(dst->kind), "%s", proto[0] ? proto : "json");
+        snprintf(dst->proto, sizeof(dst->proto), "%s", proto);
+        dst->online = false;
+        dst->generic = true;
     }
     out->children_online = online;
     out->weather_ok = s_wx_ok;

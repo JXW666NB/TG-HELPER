@@ -17,6 +17,8 @@ typedef struct {
     char name[32];
     char kind[16];
     bool online;
+    bool generic;          /* true = migrated non-TGOS JSON device (no online probe; proto tells transport) */
+    char proto[12];        /* serial/udp/tcp/mqtt/... for generic devices */
 } n1_ui_child_t;
 
 typedef struct {
