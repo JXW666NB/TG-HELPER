@@ -1,20 +1,20 @@
-# TG 智能网关 N1（ESP32 经典版 / ESP32-S3 / ESP32-C3 + SSD1306 128×64，固件 N1-0.4.0）
+# TG 智能网关 N1（ESP32 经典版 / ESP32-S3 / ESP32-C3 + SSD1306 128×64，固件 N1-0.5.1）
 
 N1 是 TGOS 生态里的 **局域网设备中枢 / 网关**：电脑（TG Helper）只绑定 N1 一台设备；台灯 L2 等 TGOS 设备由 N1 负责发现、入网（join/bind）、密钥保管、在线检测与按名字转发控制。PC 不保存子设备 IP、端口或密钥。
 
 > 与眼镜 / 台灯不同，N1 是独立的 **ESP-IDF 原生工程**（不跑 MicroPython），因为它的职责只有网络、注册表与 OLED 状态显示；不需要 MicroPython 运行时。
 >
-> **N1-0.4.0 起同一套源码支持三个目标**：ESP32 经典版、ESP32-S3 Super Mini、ESP32-C3 Super Mini。
+> **N1-0.5.1 起同一套源码支持三个目标**：ESP32 经典版、ESP32-S3 Super Mini、ESP32-C3 Super Mini（0.5.1 三个目标均编译通过）。
 > - ESP32 经典版：原 N1 板（OLED SDA=21 / SCL=22），已实机验证。
-> - **ESP32-S3 Super Mini：已实机验证**（N1-0.4.0：启动/Wi-Fi/UDP/TGH 绑定/接管台灯 L2/控制；OLED 当时未接，无屏路径已跑通，接屏路径见下）。
-> - **ESP32-C3 Super Mini：同一源码 `set-target esp32c3` 编译通过**；本机没有 C3 板，**尚未实机验证**（引脚自动探测逻辑与 S3 共用，C3 板接上后如屏不亮请把 SDA/SCL 接线告诉我）。
+> - **ESP32-S3 Super Mini：已实机验证**（N1-0.5.1：启动/Wi-Fi/UDP/TGH 绑定/接管台灯 L2/控制/OLED 中文界面/通用 JSON 设备迁移/UDP·TCP 直发/serial 回调电脑；N1-0.4.0 起 OLED I2C 引脚自动探测）。
+> - **ESP32-C3 Super Mini：同一源码编译通过**；本机没有 C3 板，**尚未实机验证**（引脚自动探测逻辑与 S3 共用，C3 板接上后如屏不亮请把 SDA/SCL 接线告诉我）。
 
 ## 1. 角色
 
 | 角色 | 说明 |
 |---|---|
 | **设备角色**（对电脑） | 和台灯相同的 TGOS 发现/入职/绑定协议：UDP 9999 广播 `kind="gateway"`、端口 1225 提供 `/info` `/bind` `/unbind`；绑定后每次开机用 `key_id` 对暗号（`tg_accept`）。 |
-| **网关角色**（对子设备） | 维护子设备注册表（名称/类型/IP/密钥，最多 8 台，存 NVS `tgos_hub`）；扫描/接管子设备、按名字转发 `/cmd`、代理 `/state`、移除时让子设备 `/unbind`。 |
+| **网关角色**（对子设备） | 维护 TGOS 子设备注册表（名称/类型/IP/密钥，最多 8 台，存 NVS `tgos_hub`）；扫描/接管子设备、按名字转发 `/cmd`、代理 `/state`、移除时让子设备 `/unbind`。**另外**维护通用 JSON 设备表（最多 8 台，`jd0..jd7`）：接收 TGH 迁来的非 TGOS 设备 JSON，按 `protocol/params` 直接发 UDP/TCP，或回调电脑代发 serial/MQTT；子设备 UDP 公告 `key_id` 匹配时自动跟随新 IP。 |
 
 ## 2. 硬件与接线
 
@@ -27,6 +27,7 @@ N1 是 TGOS 生态里的 **局域网设备中枢 / 网关**：电脑（TG Helper
 | **ESP32-C3 Super Mini** | ESP32-C3，4 MB | 原生 USB-Serial/JTAG | bootloader **`0x0`** | **自动探测**（优先 GPIO8/9、5/6、6/7、4/5…） |
 
 - SSD1306 128×64 OLED：地址 **0x3C**（自动探测也会试 0x3D），3.3 V 供电，SDA/SCL 接对应 GPIO
+- **天线注意（S3 Super Mini 实测踩坑）**：板载 PCB 天线在板边；OLED 屏/外壳/金属若正压在天线上，2.4G 会被遮挡失谐，串口表现是 `wifi:state: init -> auth -> init` 循环、N1 反复连不上热点。OLED 请用铜柱/排线前移或侧置，天线区域留空、外壳开窗（不要金属）；装好后先单独确认能连热点再合壳。
 - **没有接 OLED 也能工作**：串口打印 `no OLED, gateway still running`，网关 / HTTP / UDP 功能照常
 - 接线：`VCC→3.3V`、`GND→GND`、`SDA→所选 GPIO`、`SCL→所选 GPIO`
   - **推荐接法（C3/S3 Super Mini）**：`SDA=GPIO8`、`SCL=GPIO9`（自动探测第一候选；GPIO9 同时是 BOOT 键，外接 OLED 上拉不影响正常启动）
@@ -139,12 +140,13 @@ $lines | Set-Content -LiteralPath $csv -Encoding ascii
 
 | 接口 | 说明 |
 |---|---|
-| `GET /id` | 自身信息：`name/kind/fw/ip/port/bound/key_id/children` |
-| `GET /gateway/devices` | 子设备列表：`[{name,kind,ip,online,key_id}]`（列出前会探测子设备 `/id` 更新在线状态） |
-| `POST /gateway/adopt {"ip":"..."}` | 让 N1 去 join+bind 指定设备（N1 生成并保管密钥），返回子设备信息 |
-| `POST /gateway/route {"name":"台灯L2","cmd":"brightness=80"}` | 按名字找子设备并转发 `/cmd` |
-| `GET /gateway/state?name=台灯L2` | 代理查询子设备 `/state`（支持 URL 编码中文名） |
-| `POST /gateway/remove {"name":"..."}` | 解绑子设备（调子设备 `/unbind`，让它恢复广播）+ 从注册表移除 |
+| `GET /id` | 自身信息：`name/kind/fw/ip/port/bound/key_id/children/json_children`（`children` = TGOS 子设备 + JSON 设备总数） |
+| `GET /gateway/devices` | 设备列表：TGOS 子设备 `{name,kind,ip,online,key_id}` + 通用 JSON 设备 `{name,kind=protocol,ip,generic:true,protocol,profile:{device_type,on_msg,off_msg,controls:[{name,cmd}]}}`；**不再逐台探测**（在线由公告/路由更新，避免离线子设备拖住接口） |
+| `POST /gateway/adopt {"ip":"..."}` | 让 N1 去 join+bind 指定 TGOS 设备（N1 生成并保管密钥），返回子设备信息 |
+| `POST /gateway/register {...设备 JSON, pc_url, pc_key}` | **接收 TGH 迁来的非 TGOS 设备**：保存 `name/device_type/protocol/params/on_msg/off_msg/presets`（≤1023 字节，NVS `jd0..jd7`）并记录电脑回调地址；UDP/TCP 校验 `params.ip/port`；返回 `{ok,name}` |
+| `POST /gateway/route {"name":"台灯L2","cmd":"brightness=80"}` | 按名字：TGOS 子设备转发 `/cmd`；JSON 设备按 `protocol` 发送。`bool` 的 `on/off`、`complex` 的预设名会先按同一规则映射成 raw msg；消息原样发送 |
+| `GET /gateway/state?name=台灯L2` | 代理查询 TGOS 子设备 `/state`（JSON 设备无 state，返回 `ok:0`） |
+| `POST /gateway/remove {"name":"..."}` | TGOS 子设备：调 `/unbind`（离线时跳过）+ 移除；JSON 设备：移除并返回 `{ok,generic:true,name,config:{...原设备 JSON...}}` |
 
 绑定端口（TCP 1225）：`GET /info`、`POST /bind {"key":"...","pc":"..."}`、`POST /unbind`；UDP 9999：`TGOS-DISCOVER`/`TGH-DISCOVER` 应答、`tg_join` → `tg_join_ack`、`tg_accept`；作为网关还会对子设备公告按 `key_id` 回 `tg_accept`。
 
@@ -156,7 +158,9 @@ $lines | Set-Content -LiteralPath $csv -Encoding ascii
    - 台灯自动出现在 TG Home 设备面板（协议 `tgos`，参数为 `gateway_ip/name/via=gateway`），预设按钮来自台灯自述 profile。
 3. 控制：TG Home 卡片 / 自由指令 / `POST /api/devices/台灯L2/control` / AI `control_complex_device("台灯L2","亮度 80%")`，全部经 N1 `/gateway/route` 按名字转发。
 4. 其他：`POST /api/web/iot/tgos/gateway/refresh` 刷新子设备；`POST /api/web/iot/tgos/gateway/remove` 移出；`POST /api/web/iot/tgos/route` 直接按名字控制；`GET /api/web/iot/tgos/devices` 返回网关 + 子设备（子设备带 `via:"gateway"`）。
-5. **换板迁移（旧 N1 → S3/C3 N1）**：旧 N1 断电 → 新 N1 写 Wi-Fi NVS 并启动 → TGH 解绑旧 N1（若还留着旧记录）→ 绑定新 N1 → 把台灯转交给新 N1。TGH 的 `~/.tgh_tgos.json` 只保留新 N1 一条；旧 N1 与新 N1 同名 `网关N1`，不要让两台同时上电。
+5. **非 TGOS 设备迁移（0.5.1 / TGH 新逻辑）**：TG Home 设备卡片长按 ≡ 拖到 N1 文件夹：TGH 调 `/gateway/register` 把设备 JSON 交给 N1，成功后删除 TGH 本地设备（完整备份留在 `~/.tgh_moved_devices.json`），N1 的 `/gateway/devices` 带 `generic:true` + profile，TGH `sync_home` 生成 `tgos` 卡片（标 `经 N1`）；拖出时 `/gateway/release` 调 N1 `/gateway/remove` 取回原 JSON 并恢复本地设备。UDP/TCP 由 N1 直接发；serial/MQTT 由 N1 POST 到 `pc_url` 的 `/api/internal/gateway/execute`，电脑按原协议代发（`pc_url/pc_key` 随 `/gateway/register` 下发并保存 NVS）。
+6. **DHCP 换 IP**：N1 收到子设备公告且 `key_id` 匹配 → 更新子设备 IP 并保存（实测热点重启后 L2 `.122→.206` 自动跟随）；TGH 已知绑定失联时听 UDP 9999 公告，按 `key_id` 跟随 N1 新 IP 后重探（实测 `.118→.182`）。
+7. **换板迁移（旧 N1 → S3/C3 N1）**：旧 N1 断电 → 新 N1 写 Wi-Fi NVS 并启动 → TGH 解绑旧 N1（若还留着旧记录）→ 绑定新 N1 → 把台灯转交给新 N1。TGH 的 `~/.tgh_tgos.json` 只保留新 N1 一条；旧 N1 与新 N1 同名 `网关N1`，不要让两台同时上电。
 
 ## 7. 已知限制 / 待办
 
@@ -167,11 +171,15 @@ $lines | Set-Content -LiteralPath $csv -Encoding ascii
 - **配网**：没有 AP 配网，改 Wi-Fi 需重新生成 NVS 并写 `0x9000`。
 - **天气**：`wttr.in` 按公网 IP 自动定位，可能和实际城市有偏差；如需固定城市/换数据源，可在 `weather_task()` 里把 URL 改成 `/?format=...` 并加城市参数。天气依赖 N1 能访问外网（DNS + HTTP 80）；首次失败会 60 秒后重试。
 - **设备页**：最多显示 3 张子设备卡片，右上角 `在线数/总数` 给出总台数；超过 3 台其余不在屏上逐条列出（TG Home 有完整列表）。
-- **子设备上限**：8 台；子设备必须是实现了 TGOS `/id` `/cmd` `/state` `/bind` `/unbind` + UDP 9999 的设备（台灯 L2 已实测）。
+- **TGOS 子设备上限**：8 台；子设备必须是实现了 TGOS `/id` `/cmd` `/state` `/bind` `/unbind` + UDP 9999 的设备（台灯 L2 已实测）。**通用 JSON 设备**另占 8 个槽位（NVS `jd0..jd7`），单台配置 ≤1023 字节（`notes`/`icon` 不迁入，留在 TGH 备份）；JSON 设备目前不在 N1 OLED 设备页显示（OLED 仍列 TGOS 子设备；TG Home 文件夹里完整显示）。
+- **JSON 设备执行边界**：UDP/TCP 由 N1 直接发（已用临时 UDP/TCP 设备实测：接收端源地址 `192.168.137.182`）；serial/MQTT 由 N1 回调 TGH 代发，因此 **TGH 必须运行且能访问**（N1→`pc_url` 5001；`bridge_api_key` 配置后校验）；DJI 串口 COM14 不在电脑时返回真实 `serial failed on COM14` 错误。MQTT 回调路径代码已接但本机无 MQTT 设备/broker 未实测直连。
+- **天线/热点**：N1 连不上热点时先查 N1 串口是否 `auth -> init` 循环；确认热点 SSID/密码与 NVS 一致后，重点检查 OLED/外壳是否遮挡板载天线（见 2.1）。热点重启后 IP 可能变化，0.5.1 已做 N1 子设备与 TGH 绑定记录自动跟随，但仍建议尽量固定热点/减少重启。
 - NVS 中保存的 Wi-Fi/绑定/子设备在重刷 app 时保留；整片擦除后需重新配网、重新绑定 N1 与转交子设备。
 
 ## 8. 版本记录
 
+- **N1-0.5.1**：通用 JSON 设备表（`/gateway/register`、`/gateway/devices` 带 `generic` profile、`/gateway/remove` 返回原 JSON、`/gateway/route` 按协议分发）；UDP/TCP 由 N1 直发，serial/MQTT 回调电脑 `/api/internal/gateway/execute`；`/gateway/devices` 不再阻塞探测；子设备公告按 `key_id` 自动跟随 DHCP 新 IP；S3 实机 + 经典 ESP32/C3 编译通过；TGH 真迁移/回迁、UDP/TCP 实收、DJI 串口回调错误链路实测。
+- **N1-0.5.0**：加入通用 JSON 设备表/注册/路由与 PC 回调（过渡版本；0.5.1 修复离线子设备拖慢 `/gateway/devices` 与 DHCP 换 IP 跟随）。
 - **N1-0.4.0**：三目标支持（ESP32 / ESP32-S3 / ESP32-C3）；C3/S3 OLED I2C 引脚自动探测（`ssd1306_init_auto`）；`sdkconfig.defaults.<target>`；S3 实机验证（8MB，COM18），C3 编译验证；TGH 迁移台灯流程实测。
 - **N1-0.3.1**：修复 12×12 字模解码位测试（`0x8000>>c` → `1u << (size-1-c)`），底部小字完整显示。
 - **N1-0.3.0**：GB2312 12/16 点阵字库 + 全中文 UI；app 增大到 1.31 MB，改 3 MB 自定义分区。

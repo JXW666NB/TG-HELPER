@@ -26,12 +26,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.error
 
 DISCOVER_PORT = 9999
 BIND_PORT = 1225
 STORE = os.path.join(os.path.expanduser("~"), ".tgh_tgos.json")
 # 非 TGOS 设备挂在网关文件夹里的归属表（仅 TG Home 分组/展示；N1 不参与执行）
 GATEWAY_GROUPS = os.path.join(os.path.expanduser("~"), ".tgh_gateway_groups.json")
+MOVED_STORE = os.path.join(os.path.expanduser("~"), ".tgh_moved_devices.json")
 _NAME = socket.gethostname() or "TGH-PC"
 _TIMEOUT = 8
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -90,6 +92,43 @@ def _clean_groups(groups):
     return out
 
 
+def _load_moved():
+    try:
+        with open(MOVED_STORE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_moved(data):
+    try:
+        with open(MOVED_STORE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def _moved_save(name, devdict):
+    """迁移到 N1 的非 TGOS 设备在 TGH 留一份完整配置（备注/图标/原 id 等），移回时还原。"""
+    data = _load_moved()
+    data[str(name)] = devdict
+    _save_moved(data)
+
+
+def _moved_get(name):
+    d = _load_moved().get(str(name))
+    return d if isinstance(d, dict) else None
+
+
+def _moved_del(name):
+    data = _load_moved()
+    if str(name) in data:
+        data.pop(str(name), None)
+        _save_moved(data)
+
+
 # ------------------------------------------------------------------ 网络
 
 def _http(method, url, body=None, timeout=_TIMEOUT):
@@ -99,8 +138,23 @@ def _http(method, url, body=None, timeout=_TIMEOUT):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with _OPENER.open(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", "ignore")
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as exc:
+        # 设备/网关卡用 4xx/5xx 返回 JSON 错误（如 ok:0 + error）；保留真实错误信息
+        try:
+            raw = exc.read().decode("utf-8", "ignore")
+        except Exception:
+            raw = ""
+        try:
+            parsed = json.loads(raw) if raw.strip().startswith("{") else None
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed.setdefault("ok", 0)
+            return parsed
+        raise
     return json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
 
 
@@ -406,7 +460,10 @@ def gateways(check_online=True):
 
 
 def _child_profile(child):
-    """子设备自述 profile：从设备 /info 临时读取，不写入任何持久文件。"""
+    """子设备自述 profile：网关返回的 profile 优先（通用 JSON 设备没有 /info），否则读 /info。"""
+    prof = (child or {}).get("profile")
+    if isinstance(prof, dict):
+        return prof
     ip = str((child or {}).get("ip") or "").strip()
     if not ip:
         return {}
@@ -417,6 +474,42 @@ def _child_profile(child):
     if isinstance(ident, dict) and isinstance(ident.get("profile"), dict):
         return ident["profile"]
     return {}
+
+
+def _scan_announces(timeout=1.0):
+    """听 UDP 9999 的 TGOS 公告，返回 {ip: announce}；用于按键值指纹跟随 DHCP 新 IP。"""
+    out = {}
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.25)
+        for bcast in ("255.255.255.255",):
+            try:
+                sock.sendto(b"TGOS-DISCOVER", (bcast, DISCOVER_PORT))
+            except Exception:
+                pass
+        end = time.time() + max(0.2, timeout)
+        while time.time() < end:
+            try:
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                break
+            try:
+                a = json.loads(data.decode("utf-8", "ignore"))
+            except Exception:
+                continue
+            if isinstance(a, dict) and a.get("tgos") == 1:
+                out[addr[0]] = a
+    except Exception:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return out
 
 
 def _accept_if_known(rec, ident):
@@ -441,6 +534,35 @@ def devices(check_online=True):
         with ThreadPoolExecutor(max_workers=min(8, len(known))) as pool:
             for ip, ident in pool.map(lambda x: (x, _probe_ident(x)), list(known.keys())):
                 idents[ip] = ident
+        # 已知设备失联时（常见于热点重启后 DHCP 换 IP）：听公告，按 key_id 跟随新 IP 后重探一次
+        missing = [ip for ip in list(known.keys()) if idents.get(ip) is None]
+        if missing:
+            ann = _scan_announces(1.0)
+            moved = False
+            if ann:
+                for old_ip in missing:
+                    rec = known.get(old_ip)
+                    if not isinstance(rec, dict):
+                        continue
+                    kid = str(rec.get("key_id") or "")
+                    if not kid:
+                        continue
+                    for aip, a in ann.items():
+                        if aip == old_ip:
+                            continue
+                        if str(a.get("key_id") or "") == kid:
+                            rec2 = dict(rec)
+                            rec2["ip"] = aip
+                            known.pop(old_ip, None)
+                            known[aip] = rec2
+                            idents.pop(old_ip, None)
+                            moved = True
+                            break
+            if moved:
+                _save(known)
+                with ThreadPoolExecutor(max_workers=min(8, len(known))) as pool:
+                    for ip, ident in pool.map(lambda x: (x, _probe_ident(x)), list(known.keys())):
+                        idents[ip] = ident
 
     direct = []
     gateway_items = []
@@ -785,6 +907,12 @@ def gateway_adopt(gateway_ip, child_ip):
 
 def gateway_remove(gateway_ip, name):
     """让网关忘掉一个子设备；同时从 TG Home 设备表移除。"""
+    # 通用 JSON 设备：移出必须取回原 JSON 恢复本地设备，不能只删 N1 条目
+    ch = gateway_devices(gateway_ip)
+    if ch is not None:
+        for c in ch:
+            if isinstance(c, dict) and str(c.get("name") or "") == name and (c.get("generic") or c.get("protocol")):
+                return gateway_release(gateway_ip, name)
     try:
         r = _http("POST", "http://%s/gateway/remove" % gateway_ip,
                   {"name": name}, timeout=8)
@@ -799,14 +927,148 @@ def gateway_remove(gateway_ip, name):
     return True, r
 
 
-def gateway_release(gateway_ip, name):
-    """把网关子设备移回电脑直接管辖（TG Home 文件夹拖出）：
+def _device_exec_config(dev):
+    """把 TGH 设备整理成交给 N1 的 JSON 表（执行相关字段；备注/图标留 TGH 备份）。"""
+    presets = []
+    for p in (getattr(dev, "presets", None) or []):
+        if not isinstance(p, dict):
+            continue
+        nm = str(p.get("name") or "").strip()
+        msg = str(p.get("msg") or "")
+        if not nm:
+            continue
+        item = {"name": nm, "msg": msg}
+        if "index" in p:
+            item["index"] = p.get("index")
+        presets.append(item)
+    return {
+        "name": str(getattr(dev, "name", "") or ""),
+        "device_type": str(getattr(dev, "device_type", "complex") or "complex"),
+        "protocol": str(getattr(dev, "protocol", "") or ""),
+        "params": getattr(dev, "params", {}) or {},
+        "on_msg": str(getattr(dev, "on_msg", "ON") or "ON"),
+        "off_msg": str(getattr(dev, "off_msg", "OFF") or "OFF"),
+        "presets": presets,
+    }
 
-    顺序必须是「先让网关移除、再让电脑绑定」：
-      1) N1 /gateway/remove：N1 会让子设备 /unbind 并从注册表摘掉（子设备恢复广播）
-      2) 电脑 join + bind 子设备：密钥改由电脑保管，写入 ~/.tgh_tgos.json
-    若电脑绑定失败，尽量让网关重新接管（rollback），避免设备悬空。
+
+def gateway_attach(gateway_ip, name):
+    """把非 TGOS 设备真正迁到 N1：N1 保存整张设备 JSON 表并负责执行；成功后删除 TGH 本地设备。
+    N1 能直接发的协议（UDP/TCP）由 N1 发；serial/MQTT 由 N1 回调 TGH 代发。
     返回 (ok, dict 或错误字符串)。"""
+    from IOT_manager import iot_manager
+    gateway_ip = str(gateway_ip or "").strip()
+    name = str(name or "").strip()
+    if not gateway_ip or not name:
+        return False, "缺少 gateway_ip 或 name"
+    known = _load()
+    if gateway_ip not in known:
+        return False, "网关未绑定: %s" % gateway_ip
+    dev = iot_manager.get_device(name)
+    if dev is None:
+        return False, "本地设备不存在: %s" % name
+    if getattr(dev, "protocol", "") == "tgos":
+        return False, "TGOS 设备请用 adopt 交给网关"
+    cfg = _device_exec_config(dev)
+    pc_url, pc_key = _pc_bridge_for(gateway_ip)
+    payload = dict(cfg)
+    payload["pc_url"] = pc_url
+    payload["pc_key"] = pc_key
+    try:
+        r = _http("POST", "http://%s/gateway/register" % gateway_ip, payload, timeout=12)
+    except Exception as exc:
+        return False, "网关未响应: %s" % str(exc)[:100]
+    if not isinstance(r, dict) or not r.get("ok"):
+        return False, "N1 拒绝迁移: %s" % str(r)[:160]
+    # N1 已保存配置；保存 TGH 完整配置（备注/图标/原 id），然后删除本地设备
+    full = dev.to_dict() if hasattr(dev, "to_dict") else None
+    if not isinstance(full, dict):
+        full = dict(cfg)
+        full.update({"icon": getattr(dev, "icon", ""), "notes": getattr(dev, "notes", "")})
+    _moved_save(name, full)
+    if not iot_manager.remove_device(name):
+        _moved_del(name)
+        try:
+            _http("POST", "http://%s/gateway/remove" % gateway_ip, {"name": name}, timeout=8)
+        except Exception:
+            pass
+        return False, "删除本地设备失败，已撤销迁移"
+    try:
+        sync_home()
+    except Exception:
+        pass
+    return True, {
+        "gateway_ip": gateway_ip,
+        "name": name,
+        "protocol": cfg.get("protocol"),
+        "managed": "n1",
+        "json": True,
+    }
+
+
+def _release_json_device(gateway_ip, name):
+    """把 N1 里的通用 JSON 设备移回 TGH：N1 删除并返回原 JSON → TGH 恢复本地设备。"""
+    from IOT_manager import iot_manager
+    try:
+        r = _http("POST", "http://%s/gateway/remove" % gateway_ip,
+                  {"name": name}, timeout=12)
+    except Exception as exc:
+        return False, "网关未响应: %s" % str(exc)[:100]
+    if not isinstance(r, dict) or not r.get("ok"):
+        return False, "N1 移出失败: %s" % str(r)[:160]
+    backup = _moved_get(name) or {}
+    cfg = r.get("config")
+    if not isinstance(cfg, dict):
+        cfg = dict(backup)
+    proto = str(cfg.get("protocol") or "").strip()
+    if not proto:
+        return False, "N1 没有返回设备配置，无法恢复本地设备"
+    data = {
+        "id": backup.get("id"),
+        "name": str(cfg.get("name") or name),
+        "device_type": str(cfg.get("device_type") or backup.get("device_type") or "complex"),
+        "protocol": proto,
+        "params": cfg.get("params") if isinstance(cfg.get("params"), dict) else {},
+        "icon": str(backup.get("icon") or ""),
+        "on_msg": str(cfg.get("on_msg") or "ON"),
+        "off_msg": str(cfg.get("off_msg") or "OFF"),
+        "presets": cfg.get("presets") if isinstance(cfg.get("presets"), list) else [],
+        "notes": str(backup.get("notes") or ""),
+    }
+    # 先移除 N1 子设备在 TG Home 的 tgos 条目，再恢复成本地设备
+    cur = iot_manager.get_device(name)
+    if cur is not None:
+        iot_manager.remove_device(name)
+    if not iot_manager.add_device(data):
+        try:
+            payload = {"name": data["name"], "device_type": data["device_type"], "protocol": data["protocol"],
+                       "params": data["params"], "on_msg": data["on_msg"], "off_msg": data["off_msg"],
+                       "presets": data["presets"]}
+            pc_url, pc_key = _pc_bridge_for(gateway_ip)
+            payload["pc_url"] = pc_url
+            payload["pc_key"] = pc_key
+            _http("POST", "http://%s/gateway/register" % gateway_ip, payload, timeout=10)
+        except Exception:
+            pass
+        return False, "恢复本地设备失败（已尽量放回 N1）"
+    try:
+        sync_home()
+    except Exception:
+        pass
+    _moved_del(name)
+    return True, {
+        "gateway_ip": gateway_ip,
+        "name": name,
+        "protocol": proto,
+        "restored": True,
+        "json": True,
+    }
+
+
+def gateway_release(gateway_ip, name):
+    """把 N1 里的设备移回电脑（TG Home 文件夹拖出）：
+    - TGOS 子设备：N1 /gateway/remove 后电脑 join+bind（密钥改由电脑保管）；
+    - 非 TGOS JSON 设备：N1 删除并返回原 JSON，TGH 恢复本地设备（N1 不再保留）。"""
     ch = gateway_devices(gateway_ip)
     if ch is None:
         return False, "网关未响应: %s" % gateway_ip
@@ -817,11 +1079,13 @@ def gateway_release(gateway_ip, name):
             break
     if child is None:
         return False, "网关 %s 下没有设备「%s」" % (gateway_ip, name)
+    if child.get("generic") or child.get("protocol"):
+        return _release_json_device(gateway_ip, name)
     child_ip = str(child.get("ip") or "").strip()
     if not child_ip:
         return False, "子设备「%s」缺少 IP，无法改为电脑直连" % name
 
-    # 1) 网关摘除（N1 会调子设备 /unbind）
+    # TGOS 子设备：1) 网关摘除（N1 会调子设备 /unbind）
     try:
         r = _http("POST", "http://%s/gateway/remove" % gateway_ip,
                   {"name": name}, timeout=8)
@@ -837,7 +1101,6 @@ def gateway_release(gateway_ip, name):
         joined = join(child_ip, timeout=2.0)
     ok, res = bind(child_ip)
     if not ok:
-        # 回滚：让网关重新接管；若回滚失败，设备处于未绑定状态，可重新扫描绑定
         try:
             ra_ok, _ra = gateway_adopt(gateway_ip, child_ip)
         except Exception:
@@ -860,105 +1123,23 @@ def gateway_release(gateway_ip, name):
     }
 
 
-# ------------------------------ 非 TGOS 设备：逻辑挂进网关文件夹 ------------------------------
+def gateway_detach(gateway_ip, name):
+    """兼容旧接口：等价于 gateway_release（设备移出 N1 文件夹）。"""
+    return gateway_release(gateway_ip, name)
+
 
 def gateway_groups():
-    """返回 {gateway_ip: [设备名, ...]}（只保留当前已绑定的网关）。
-    这是 TG Home 的归属/展示分组：非 TGOS 设备（串口/UDP/TCP/MQTT 等）仍由电脑执行，
-    N1 不参与其控制；用于和真实交给 N1 的 TGOS 子设备统一显示在文件夹里。"""
-    known = _load()
-    groups = _clean_groups(_load_groups())
-    return {ip: names for ip, names in groups.items() if ip in known}
-
-
-def gateway_attach(gateway_ip, name):
-    """把非 TGOS 设备放进网关文件夹（只写 TGH 归属 JSON）。返回 (ok, dict/错误)。"""
-    gateway_ip = str(gateway_ip or "").strip()
-    name = str(name or "").strip()
-    if not gateway_ip or not name:
-        return False, "缺少 gateway_ip 或 name"
-    known = _load()
-    rec = known.get(gateway_ip) or {}
-    if not rec:
-        return False, "网关未绑定: %s" % gateway_ip
-    if str(rec.get("kind") or "").strip().lower() != "gateway":
-        return False, "不是网关设备: %s" % gateway_ip
-    groups = _clean_groups(_load_groups())
-    for gw, names in groups.items():
-        if gw != gateway_ip and name in names:
-            names.remove(name)
-    names = groups.get(gateway_ip) or []
-    if name not in names:
-        names.append(name)
-    groups[gateway_ip] = names
-    if not _save_groups(_clean_groups(groups)):
-        return False, "写入归属表失败"
-    return True, {"gateway_ip": gateway_ip, "name": name, "managed": "pc"}
-
-
-def gateway_detach(gateway_ip, name):
-    """把非 TGOS 设备移出网关文件夹（恢复成外面独立卡片）。返回 (ok, dict/错误)。"""
-    gateway_ip = str(gateway_ip or "").strip()
-    name = str(name or "").strip()
-    if not gateway_ip or not name:
-        return False, "缺少 gateway_ip 或 name"
-    groups = _clean_groups(_load_groups())
-    names = groups.get(gateway_ip) or []
-    if name in names:
-        names.remove(name)
-    if names:
-        groups[gateway_ip] = names
-    else:
-        groups.pop(gateway_ip, None)
-    if not _save_groups(groups):
-        return False, "写入归属表失败"
-    return True, {"gateway_ip": gateway_ip, "name": name, "removed": True}
+    """旧版逻辑分组已废弃（现在非 TGOS 设备会真正迁入 N1）；保留空实现兼容旧调用。"""
+    return {}
 
 
 def gateway_forget_device(name):
-    """删除设备时：从所有网关归属分组里清掉它。"""
-    name = str(name or "").strip()
-    if not name:
-        return
-    groups = _clean_groups(_load_groups())
-    changed = False
-    for gw in list(groups.keys()):
-        if name in groups[gw]:
-            groups[gw].remove(name)
-            changed = True
-            if not groups[gw]:
-                groups.pop(gw, None)
-    if changed:
-        _save_groups(groups)
+    return None
 
 
 def gateway_rename_device(old, new):
-    """设备改名时：同步归属分组里的设备名。"""
-    old = str(old or "").strip()
-    new = str(new or "").strip()
-    if not old or not new or old == new:
-        return
-    groups = _clean_groups(_load_groups())
-    changed = False
-    for gw in list(groups.keys()):
-        if old in groups[gw]:
-            renamed = []
-            for n in groups[gw]:
-                n2 = new if n == old else n
-                if n2 not in renamed:
-                    renamed.append(n2)
-            groups[gw] = renamed
-            changed = True
-    if changed:
-        _save_groups(_clean_groups(groups))
+    return None
 
 
 def gateway_drop_gateway(gateway_ip):
-    """网关解绑时清掉它的归属分组。"""
-    gateway_ip = str(gateway_ip or "").strip()
-    if not gateway_ip:
-        return
-    groups = _clean_groups(_load_groups())
-    if gateway_ip in groups:
-        groups.pop(gateway_ip, None)
-        _save_groups(groups)
+    return None

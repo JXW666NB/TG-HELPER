@@ -34,6 +34,7 @@
 #include "esp_sntp.h"
 #include "mbedtls/sha256.h"
 #include "driver/gpio.h"
+#include "cJSON.h"
 
 #include <time.h>
 #include "freertos/FreeRTOS.h"
@@ -52,12 +53,17 @@ static const char *TAG = "n1";
 #define BIND_PORT     1225
 #define N1_NAME       "网关N1"
 #define N1_KIND       "gateway"
-#define N1_FW         "N1-0.4.0"
+#define N1_FW         "N1-0.5.1"
 
 #define MAX_CHILDREN   8
 #define CHILD_NAME     32
 #define CHILD_IP       16
 #define CHILD_KEY      80
+
+/* Generic JSON devices migrated from TGH (non-TGOS): TGH's device JSON table
+ * is handed to N1; N1 stores it and sends messages per protocol. */
+#define MAX_JSON_DEVS  8
+#define JSON_CFG_MAX   1024
 
 #define ANNOUNCE_UNBOUND_MS 2000
 #define ANNOUNCE_BOUND_MS   5000
@@ -87,6 +93,8 @@ static bool s_bound;                  /* PC bound to the N1 itself */
 static char s_key[CHILD_KEY];
 static char s_key_id[20];
 static char s_pc[64];
+static char s_pc_url[96];            /* PC bridge base URL (e.g. http://192.168.137.1:5001) */
+static char s_pc_key[80];            /* PC bridge API key (may be empty) */
 static volatile int64_t s_pair_until_us;
 static volatile int64_t s_accept_until_us;
 static volatile bool s_accepted;
@@ -101,6 +109,15 @@ typedef struct {
 
 static child_t s_children[MAX_CHILDREN];
 static int s_child_count;
+
+typedef struct {
+    bool used;
+    char name[CHILD_NAME];
+    char cfg[JSON_CFG_MAX];          /* canonical device JSON (name/device_type/protocol/params/on/off/presets) */
+} json_dev_t;
+
+static json_dev_t s_json_devs[MAX_JSON_DEVS];
+static int s_json_count;
 
 /* Wi-Fi SSID + weather cache (shown on the OLED UI, filled by weather_task). */
 static char s_ssid[33];
@@ -144,6 +161,17 @@ static bool nvs_write(const char *ns, const char *key, const char *val)
     }
     nvs_close(h);
     return err == ESP_OK;
+}
+
+static void nvs_erase(const char *ns, const char *key)
+{
+    nvs_handle_t h;
+    if (nvs_open(ns, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    nvs_erase_key(h, key);
+    nvs_commit(h);
+    nvs_close(h);
 }
 
 static void key_id_of(const char *key, char *out, size_t out_len)
@@ -391,7 +419,7 @@ static bool http_call(const char *host, int port, const char *method, const char
     if (sock < 0) {
         return false;
     }
-    char req[512];
+    char req[1280];
     int n;
     if (body != NULL) {
         n = snprintf(req, sizeof(req),
@@ -704,6 +732,303 @@ static void child_check_online(void)
     }
 }
 
+/* ------------------------------------------- 通用 JSON 设备（TGH 迁入的非 TGOS 设备） */
+
+static const char *jstr(const cJSON *o, const char *key)
+{
+    if (o == NULL || !cJSON_IsObject(o)) {
+        return "";
+    }
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(o, key);
+    return (cJSON_IsString(it) && it->valuestring) ? it->valuestring : "";
+}
+
+static int jint(const cJSON *o, const char *key, int def)
+{
+    if (o == NULL || !cJSON_IsObject(o)) {
+        return def;
+    }
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(o, key);
+    return cJSON_IsNumber(it) ? it->valueint : def;
+}
+
+static void json_devs_save(void)
+{
+    for (int i = 0; i < MAX_JSON_DEVS; i++) {
+        char key[8];
+        snprintf(key, sizeof(key), "jd%d", i);
+        if (i < s_json_count && s_json_devs[i].used && s_json_devs[i].cfg[0]) {
+            nvs_write("tgos_hub", key, s_json_devs[i].cfg);
+        } else {
+            nvs_erase("tgos_hub", key);
+        }
+    }
+}
+
+static void json_devs_load(void)
+{
+    s_json_count = 0;
+    memset(s_json_devs, 0, sizeof(s_json_devs));
+    for (int i = 0; i < MAX_JSON_DEVS; i++) {
+        char key[8];
+        char buf[JSON_CFG_MAX];
+        snprintf(key, sizeof(key), "jd%d", i);
+        if (!nvs_read("tgos_hub", key, buf, sizeof(buf))) {
+            break;
+        }
+        if (buf[0] == 0) {
+            continue;
+        }
+        cJSON *o = cJSON_Parse(buf);
+        if (o == NULL) {
+            continue;
+        }
+        const char *nm = jstr(o, "name");
+        if (nm[0] && s_json_count < MAX_JSON_DEVS) {
+            json_dev_t *d = &s_json_devs[s_json_count++];
+            d->used = true;
+            snprintf(d->name, sizeof(d->name), "%s", nm);
+            snprintf(d->cfg, sizeof(d->cfg), "%s", buf);
+        }
+        cJSON_Delete(o);
+    }
+    ESP_LOGI(TAG, "json devices loaded: %d", s_json_count);
+}
+
+static int json_dev_find(const char *name)
+{
+    for (int i = 0; i < s_json_count; i++) {
+        if (s_json_devs[i].used && strcmp(s_json_devs[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* profile for TGH sync_home: {device_type, on_msg, off_msg, controls:[{name,cmd}...]} */
+static void profile_from_cfg(const cJSON *cfg, cJSON *out)
+{
+    const char *dt = jstr(cfg, "device_type");
+    cJSON_AddStringToObject(out, "device_type", dt[0] ? dt : "complex");
+    const char *on = jstr(cfg, "on_msg");
+    cJSON_AddStringToObject(out, "on_msg", on[0] ? on : "ON");
+    const char *off = jstr(cfg, "off_msg");
+    cJSON_AddStringToObject(out, "off_msg", off[0] ? off : "OFF");
+    cJSON *ctrls = cJSON_AddArrayToObject(out, "controls");
+    const cJSON *presets = cJSON_GetObjectItemCaseSensitive(cfg, "presets");
+    const cJSON *p;
+    cJSON_ArrayForEach(p, presets) {
+        const char *pn = jstr(p, "name");
+        const char *pm = jstr(p, "msg");
+        if (pm[0] == 0) {
+            continue;
+        }
+        cJSON *c = cJSON_CreateObject();
+        cJSON_AddStringToObject(c, "name", pn[0] ? pn : pm);
+        cJSON_AddStringToObject(c, "cmd", pm);
+        cJSON_AddItemToArray(ctrls, c);
+    }
+}
+
+/* 与 TGH 同规则：bool on/off→on_msg/off_msg；complex 预设名→msg；否则原样；避免重复映射时误改。 */
+static void json_effective_cmd(const cJSON *cfg, const char *cmd, char *out, size_t out_len)
+{
+    snprintf(out, out_len, "%s", cmd);
+    const char *dt = jstr(cfg, "device_type");
+    if (strcmp(dt, "bool") == 0) {
+        const char *on = jstr(cfg, "on_msg");
+        const char *off = jstr(cfg, "off_msg");
+        if (strcmp(cmd, "on") == 0) {
+            snprintf(out, out_len, "%s", on[0] ? on : "ON");
+        } else if (strcmp(cmd, "off") == 0) {
+            snprintf(out, out_len, "%s", off[0] ? off : "OFF");
+        }
+        return;
+    }
+    const cJSON *presets = cJSON_GetObjectItemCaseSensitive(cfg, "presets");
+    const cJSON *p;
+    cJSON_ArrayForEach(p, presets) {
+        if (strcmp(jstr(p, "name"), cmd) == 0) {
+            const char *m = jstr(p, "msg");
+            if (m[0]) {
+                snprintf(out, out_len, "%s", m);
+            }
+            break;
+        }
+    }
+}
+
+static bool send_udp_raw(const char *host, int port, const char *msg, char *out, size_t out_len)
+{
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    char portstr[8];
+    snprintf(portstr, sizeof(portstr), "%d", port);
+    if (getaddrinfo(host, portstr, &hints, &res) != 0 || res == NULL) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"udp resolve failed\"}");
+        return false;
+    }
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) {
+        freeaddrinfo(res);
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"udp socket failed\"}");
+        return false;
+    }
+    int n = (int)strlen(msg);
+    int sent = (int)sendto(sock, msg, (size_t)n, 0, res->ai_addr, res->ai_addrlen);
+    close(sock);
+    freeaddrinfo(res);
+    if (sent != n) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"udp send failed\"}");
+        return false;
+    }
+    snprintf(out, out_len, "{\"ok\":1,\"via\":\"n1\",\"protocol\":\"udp\",\"sent\":%d}", sent);
+    return true;
+}
+
+static bool send_tcp_raw(const char *host, int port, const char *msg, char *out, size_t out_len)
+{
+    int sock = tcp_connect(host, port);
+    if (sock < 0) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"tcp connect failed\"}");
+        return false;
+    }
+    int n = (int)strlen(msg);
+    int sent = (int)send(sock, msg, (size_t)n, 0);
+    close(sock);
+    if (sent != n) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"tcp send failed\"}");
+        return false;
+    }
+    snprintf(out, out_len, "{\"ok\":1,\"via\":\"n1\",\"protocol\":\"tcp\",\"sent\":%d}", sent);
+    return true;
+}
+
+/* 电脑代发：N1 保存配置/归属，但 serial（COM 口在电脑）与 mqtt（TGH 常配 localhost broker）
+ * 这类 N1 无法直接触达的协议，由 N1 回调 TGH 的 /api/internal/gateway/execute 执行。 */
+static bool json_send_pc_bridge(const cJSON *cfg, const char *name, const char *msg, char *out, size_t out_len)
+{
+    if (s_pc_url[0] == 0) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"pc bridge not configured\"}");
+        return false;
+    }
+    char host[64];
+    int port = 5001;
+    const char *p = s_pc_url;
+    if (strncmp(p, "http://", 7) == 0) {
+        p += 7;
+    }
+    const char *slash = strchr(p, '/');
+    const char *colon = strchr(p, ':');
+    if (colon != NULL && (slash == NULL || colon < slash)) {
+        size_t n = (size_t)(colon - p);
+        if (n >= sizeof(host)) n = sizeof(host) - 1;
+        memcpy(host, p, n);
+        host[n] = 0;
+        port = atoi(colon + 1);
+    } else {
+        size_t n = slash ? (size_t)(slash - p) : strlen(p);
+        if (n >= sizeof(host)) n = sizeof(host) - 1;
+        memcpy(host, p, n);
+        host[n] = 0;
+    }
+    if (host[0] == 0) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"pc bridge url invalid\"}");
+        return false;
+    }
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "key", s_pc_key);
+    cJSON *dev = cJSON_AddObjectToObject(body, "device");
+    cJSON_AddStringToObject(dev, "name", name);
+    cJSON_AddStringToObject(dev, "protocol", jstr(cfg, "protocol"));
+    const cJSON *par = cJSON_GetObjectItemCaseSensitive(cfg, "params");
+    cJSON_AddItemToObject(dev, "params", cJSON_IsObject(par) ? cJSON_Duplicate(par, 1) : cJSON_CreateObject());
+    cJSON_AddStringToObject(body, "msg", msg);
+    char *req = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (req == NULL) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"pc bridge encode failed\"}");
+        return false;
+    }
+    char resp[768];
+    bool ok = http_post_json(host, port, "/api/internal/gateway/execute", req, resp, sizeof(resp));
+    cJSON_free(req);
+    if (!ok) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"pc bridge unreachable\"}");
+        return false;
+    }
+    cJSON *r = cJSON_Parse(resp);
+    if (r == NULL) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"pc bridge bad response\"}");
+        return false;
+    }
+    cJSON *okj = cJSON_GetObjectItemCaseSensitive(r, "ok");
+    bool good = cJSON_IsTrue(okj) || (cJSON_IsNumber(okj) && okj->valueint == 1);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "ok", good ? 1 : 0);
+    cJSON_AddStringToObject(o, "via", "pc");
+    if (good) {
+        cJSON_AddStringToObject(o, "result", jstr(r, "result"));
+    } else {
+        const char *err = jstr(r, "error");
+        if (err[0] == 0) err = jstr(r, "result");
+        cJSON_AddStringToObject(o, "error", err[0] ? err : "pc execute failed");
+    }
+    char *t = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    cJSON_Delete(r);
+    if (t != NULL) {
+        snprintf(out, out_len, "%s", t);
+        cJSON_free(t);
+    } else {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"pc bridge reply encode failed\"}");
+    }
+    return good;
+}
+
+static bool json_device_route(const char *name, const char *cmd, char *out, size_t out_len)
+{
+    int idx = json_dev_find(name);
+    if (idx < 0) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"unknown device\"}");
+        return false;
+    }
+    cJSON *cfg = cJSON_Parse(s_json_devs[idx].cfg);
+    if (cfg == NULL) {
+        snprintf(out, out_len, "{\"ok\":0,\"error\":\"bad device config\"}");
+        return false;
+    }
+    char msg[256];
+    json_effective_cmd(cfg, cmd, msg, sizeof(msg));
+    const char *proto = jstr(cfg, "protocol");
+    const cJSON *par = cJSON_GetObjectItemCaseSensitive(cfg, "params");
+    bool ok = false;
+    if (strcmp(proto, "udp") == 0) {
+        const char *ip = jstr(par, "ip");
+        int port = jint(par, "port", 0);
+        if (ip[0] == 0 || port <= 0 || port > 65535) {
+            snprintf(out, out_len, "{\"ok\":0,\"error\":\"bad udp target\"}");
+        } else {
+            ok = send_udp_raw(ip, port, msg, out, out_len);
+        }
+    } else if (strcmp(proto, "tcp") == 0) {
+        const char *ip = jstr(par, "ip");
+        int port = jint(par, "port", 0);
+        if (ip[0] == 0 || port <= 0 || port > 65535) {
+            snprintf(out, out_len, "{\"ok\":0,\"error\":\"bad tcp target\"}");
+        } else {
+            ok = send_tcp_raw(ip, port, msg, out, out_len);
+        }
+    } else {
+        ok = json_send_pc_bridge(cfg, name, msg, out, out_len);
+    }
+    cJSON_Delete(cfg);
+    return ok;
+}
+
 /* --------------------------------------------------------------- 广播/入职 */
 
 static void announce_once(int sock)
@@ -785,6 +1110,12 @@ static void handle_packet(const char *pkt, const char *from_ip, int sock, struct
                                  "{\"tg_accept\":1,\"pc\":\"%s\",\"key_id\":\"%s\"}", N1_NAME, key_id);
                 sendto(sock, reply, (size_t)n, 0, (struct sockaddr *)from, sizeof(*from));
                 c->online = true;
+                if (strcmp(c->ip, from_ip) != 0) {
+                    /* 子设备 DHCP 换 IP：密钥指纹匹配后跟随公告地址，避免继续向旧 IP 发指令/探测 */
+                    ESP_LOGI(TAG, "child %s ip updated: %s -> %s", name, c->ip, from_ip);
+                    snprintf(c->ip, sizeof(c->ip), "%s", from_ip);
+                    children_save();
+                }
                 ESP_LOGI(TAG, "child %s accepted (%s)", name, from_ip);
             }
         }
@@ -859,7 +1190,7 @@ static esp_err_t bind_info(httpd_req_t *req)
 
 static esp_err_t bind_post(httpd_req_t *req)
 {
-    char body[256];
+    char body[384];
     int len = httpd_req_recv(req, body, sizeof(body) - 1);
     if (len <= 0) {
         httpd_resp_set_status(req, "400 Bad Request");
@@ -882,6 +1213,16 @@ static esp_err_t bind_post(httpd_req_t *req)
     if (json_get(body, "\"pc\"", pc, sizeof(pc)) != NULL && pc[0]) {
         snprintf(s_pc, sizeof(s_pc), "%s", pc);
         nvs_write("tgos_lan", "pc", s_pc);
+    }
+    char pc_url[96] = "";
+    if (json_get(body, "\"pc_url\"", pc_url, sizeof(pc_url)) != NULL && pc_url[0]) {
+        snprintf(s_pc_url, sizeof(s_pc_url), "%s", pc_url);
+        nvs_write("tgos_lan", "pc_url", s_pc_url);
+    }
+    char pc_key[80] = "";
+    if (json_get(body, "\"pc_key\"", pc_key, sizeof(pc_key)) != NULL && pc_key[0]) {
+        snprintf(s_pc_key, sizeof(s_pc_key), "%s", pc_key);
+        nvs_write("tgos_lan", "pc_key", s_pc_key);
     }
     ESP_LOGI(TAG, "bound by '%s', key_id %s", s_pc, s_key_id);
     char buf[160];
@@ -927,23 +1268,54 @@ static void start_bind_server(void)
 
 static esp_err_t gw_devices(httpd_req_t *req)
 {
-    child_check_online();
-    char *buf = malloc(2048);
-    if (buf == NULL) {
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
         return httpd_resp_sendstr(req, "{\"ok\":0}");
     }
-    int n = snprintf(buf, 2048, "{\"ok\":1,\"count\":%d,\"devices\":[", s_child_count);
-    for (int i = 0; i < s_child_count && n < 1900; i++) {
-        n += snprintf(buf + n, (size_t)(2048 - n),
-                      "%s{\"name\":\"%s\",\"kind\":\"%s\",\"ip\":\"%s\",\"online\":%s,\"key_id\":\"%s\"}",
-                      i ? "," : "", s_children[i].name, s_children[i].kind, s_children[i].ip,
-                      s_children[i].online ? "true" : "false",
-                      "");
+    cJSON_AddNumberToObject(root, "ok", 1);
+    cJSON *arr = cJSON_AddArrayToObject(root, "devices");
+    for (int i = 0; i < s_child_count; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "name", s_children[i].name);
+        cJSON_AddStringToObject(o, "kind", s_children[i].kind);
+        cJSON_AddStringToObject(o, "ip", s_children[i].ip);
+        cJSON_AddBoolToObject(o, "online", s_children[i].online);
+        cJSON_AddStringToObject(o, "key_id", "");
+        cJSON_AddItemToArray(arr, o);
     }
-    n += snprintf(buf + n, (size_t)(2048 - n), "]}");
+    for (int i = 0; i < s_json_count; i++) {
+        if (!s_json_devs[i].used) {
+            continue;
+        }
+        cJSON *cfg = cJSON_Parse(s_json_devs[i].cfg);
+        if (cfg == NULL) {
+            continue;
+        }
+        const char *proto = jstr(cfg, "protocol");
+        const cJSON *par = cJSON_GetObjectItemCaseSensitive(cfg, "params");
+        const char *ip = jstr(par, "ip");
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "name", s_json_devs[i].name);
+        cJSON_AddStringToObject(o, "kind", proto);
+        cJSON_AddStringToObject(o, "ip", ip);
+        cJSON_AddBoolToObject(o, "generic", true);
+        cJSON_AddStringToObject(o, "protocol", proto);
+        cJSON *prof = cJSON_AddObjectToObject(o, "profile");
+        if (prof != NULL) {
+            profile_from_cfg(cfg, prof);
+        }
+        cJSON_AddItemToArray(arr, o);
+        cJSON_Delete(cfg);
+    }
+    cJSON_AddNumberToObject(root, "count", cJSON_GetArraySize(arr));
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (txt == NULL) {
+        return httpd_resp_sendstr(req, "{\"ok\":0}");
+    }
     httpd_resp_set_type(req, "application/json");
-    esp_err_t err = httpd_resp_send(req, buf, n);
-    free(buf);
+    esp_err_t err = httpd_resp_sendstr(req, txt);
+    cJSON_free(txt);
     return err;
 }
 
@@ -983,22 +1355,127 @@ static esp_err_t gw_adopt(httpd_req_t *req)
     return httpd_resp_send(req, out, n);
 }
 
+/* 把 TGH 的非 TGOS 设备 JSON 表接收并保存到 N1（真正迁移；TGH 之后删除本地设备）。 */
+static esp_err_t gw_register(httpd_req_t *req)
+{
+    char body[2048];
+    if (recv_body(req, body, sizeof(body)) == NULL) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "no body");
+    }
+    cJSON *in = cJSON_Parse(body);
+    if (in == NULL) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"bad json\"}");
+    }
+    const char *name = jstr(in, "name");
+    const char *proto = jstr(in, "protocol");
+    if (name[0] == 0 || proto[0] == 0) {
+        cJSON_Delete(in);
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"need name and protocol\"}");
+    }
+    if (child_find(name) != NULL) {
+        cJSON_Delete(in);
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"name already used by a tgos child\"}");
+    }
+    const cJSON *par = cJSON_GetObjectItemCaseSensitive(in, "params");
+    if (strcmp(proto, "udp") == 0 || strcmp(proto, "tcp") == 0) {
+        const char *ip = jstr(par, "ip");
+        int port = jint(par, "port", 0);
+        if (ip[0] == 0 || port <= 0 || port > 65535) {
+            cJSON_Delete(in);
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"udp/tcp need params.ip and params.port\"}");
+        }
+    }
+    cJSON *cfg = cJSON_CreateObject();
+    cJSON_AddStringToObject(cfg, "name", name);
+    const char *dt = jstr(in, "device_type");
+    cJSON_AddStringToObject(cfg, "device_type", dt[0] ? dt : "complex");
+    cJSON_AddStringToObject(cfg, "protocol", proto);
+    cJSON_AddItemToObject(cfg, "params", cJSON_IsObject(par) ? cJSON_Duplicate(par, 1) : cJSON_CreateObject());
+    const char *on = jstr(in, "on_msg");
+    cJSON_AddStringToObject(cfg, "on_msg", on[0] ? on : "ON");
+    const char *off = jstr(in, "off_msg");
+    cJSON_AddStringToObject(cfg, "off_msg", off[0] ? off : "OFF");
+    const cJSON *presets = cJSON_GetObjectItemCaseSensitive(in, "presets");
+    cJSON_AddItemToObject(cfg, "presets", cJSON_IsArray(presets) ? cJSON_Duplicate(presets, 1) : cJSON_CreateArray());
+    char *cfgtxt = cJSON_PrintUnformatted(cfg);
+    cJSON_Delete(cfg);
+    char pc_url[96] = "";
+    json_get(body, "\"pc_url\"", pc_url, sizeof(pc_url));
+    char pc_key[80] = "";
+    json_get(body, "\"pc_key\"", pc_key, sizeof(pc_key));
+    if (pc_url[0]) {
+        snprintf(s_pc_url, sizeof(s_pc_url), "%s", pc_url);
+        nvs_write("tgos_lan", "pc_url", s_pc_url);
+    }
+    if (pc_url[0] || pc_key[0]) {
+        snprintf(s_pc_key, sizeof(s_pc_key), "%s", pc_key);
+        nvs_write("tgos_lan", "pc_key", s_pc_key);
+    }
+    if (cfgtxt == NULL || strlen(cfgtxt) >= JSON_CFG_MAX) {
+        if (cfgtxt != NULL) {
+            cJSON_free(cfgtxt);
+        }
+        cJSON_Delete(in);
+        httpd_resp_set_status(req, "413 Payload Too Large");
+        return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"config too large\"}");
+    }
+    int idx = json_dev_find(name);
+    if (idx < 0) {
+        if (s_json_count >= MAX_JSON_DEVS) {
+            cJSON_free(cfgtxt);
+            cJSON_Delete(in);
+            httpd_resp_set_status(req, "507 Insufficient Storage");
+            return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"json device slots full\"}");
+        }
+        idx = s_json_count++;
+    }
+    s_json_devs[idx].used = true;
+    snprintf(s_json_devs[idx].name, sizeof(s_json_devs[idx].name), "%s", name);
+    snprintf(s_json_devs[idx].cfg, sizeof(s_json_devs[idx].cfg), "%s", cfgtxt);
+    cJSON_free(cfgtxt);
+    json_devs_save();
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddNumberToObject(resp, "ok", 1);
+    cJSON_AddStringToObject(resp, "name", name);
+    char *txt = cJSON_PrintUnformatted(resp);
+    cJSON_Delete(resp);
+    cJSON_Delete(in);
+    if (txt == NULL) {
+        return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"encode failed\"}");
+    }
+    ESP_LOGI(TAG, "registered json device: %s (%s), %d total json", name, proto, s_json_count);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt);
+    cJSON_free(txt);
+    return err;
+}
+
 static esp_err_t gw_route(httpd_req_t *req)
 {
-    char body[512];
+    char body[768];
     if (recv_body(req, body, sizeof(body)) == NULL) {
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "no body");
     }
     char name[CHILD_NAME];
-    char cmd[160];
+    char cmd[256];
     if (json_get(body, "\"name\"", name, sizeof(name)) == NULL ||
         json_get(body, "\"cmd\"", cmd, sizeof(cmd)) == NULL) {
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "need name and cmd");
     }
-    char out[256];
-    bool ok = child_route(name, cmd, out, sizeof(out));
+    char out[768];
+    bool ok;
+    if (child_find(name) != NULL) {
+        ok = child_route(name, cmd, out, sizeof(out));
+    } else {
+        ok = json_device_route(name, cmd, out, sizeof(out));
+    }
     httpd_resp_set_status(req, ok ? "200 OK" : "502 Bad Gateway");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, out, strlen(out));
@@ -1022,6 +1499,8 @@ static esp_err_t gw_state(httpd_req_t *req)
             c->online = false;
             snprintf(out, sizeof(out), "{\"ok\":0,\"error\":\"device unreachable\"}");
         }
+    } else if (json_dev_find(name) >= 0) {
+        snprintf(out, sizeof(out), "{\"ok\":0,\"error\":\"no state for json device\"}");
     }
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, out, strlen(out));
@@ -1042,18 +1521,55 @@ static esp_err_t gw_remove(httpd_req_t *req)
     for (int i = 0; i < s_child_count; i++) {
         if (strcmp(s_children[i].name, name) == 0) {
             /* 真正解绑：让子设备清掉密钥并恢复广播（失败也照样从网关注册表移除） */
-            char resp[128];
-            http_post_json(s_children[i].ip, BIND_PORT, "/unbind", "{}", resp, sizeof(resp));
+            if (s_children[i].online) {
+                char resp[128];
+                http_post_json(s_children[i].ip, BIND_PORT, "/unbind", "{}", resp, sizeof(resp));
+            } else {
+                ESP_LOGW(TAG, "remove %s: offline, skip unbind", name);
+            }
             for (int j = i; j < s_child_count - 1; j++) {
                 s_children[j] = s_children[j + 1];
             }
             s_child_count--;
             children_save();
-            break;
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_sendstr(req, "{\"ok\":1,\"generic\":false}");
         }
     }
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":1}");
+    int idx = json_dev_find(name);
+    if (idx >= 0) {
+        cJSON *cfg = cJSON_Parse(s_json_devs[idx].cfg);
+        if (cfg == NULL) {
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"bad stored config\"}");
+        }
+        cJSON *resp = cJSON_CreateObject();
+        cJSON_AddNumberToObject(resp, "ok", 1);
+        cJSON_AddBoolToObject(resp, "generic", true);
+        cJSON_AddStringToObject(resp, "name", name);
+        cJSON_AddItemToObject(resp, "config", cfg);
+        char *txt = cJSON_PrintUnformatted(resp);
+        cJSON_Delete(resp);
+        for (int j = idx; j < s_json_count - 1; j++) {
+            s_json_devs[j] = s_json_devs[j + 1];
+        }
+        s_json_count--;
+        memset(&s_json_devs[s_json_count], 0, sizeof(json_dev_t));
+        json_devs_save();
+        ESP_LOGI(TAG, "removed json device: %s, %d left", name, s_json_count);
+        if (txt == NULL) {
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_sendstr(req, "{\"ok\":0,\"error\":\"encode failed\"}");
+        }
+        httpd_resp_set_type(req, "application/json");
+        esp_err_t err = httpd_resp_sendstr(req, txt);
+        cJSON_free(txt);
+        return err;
+    }
+    {
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":1,\"generic\":false}");
+    }
 }
 
 static esp_err_t gw_id(httpd_req_t *req)
@@ -1063,8 +1579,9 @@ static esp_err_t gw_id(httpd_req_t *req)
     char buf[220];
     int n = snprintf(buf, sizeof(buf),
                      "{\"name\":\"%s\",\"kind\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"port\":%d,"
-                     "\"bound\":%d,\"key_id\":\"%s\",\"children\":%d}",
-                     N1_NAME, N1_KIND, N1_FW, ip, BIND_PORT, s_bound ? 1 : 0, s_bound ? s_key_id : "", s_child_count);
+                     "\"bound\":%d,\"key_id\":\"%s\",\"children\":%d,\"json_children\":%d}",
+                     N1_NAME, N1_KIND, N1_FW, ip, BIND_PORT, s_bound ? 1 : 0, s_bound ? s_key_id : "",
+                     s_child_count + s_json_count, s_json_count);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, buf, n);
 }
@@ -1074,7 +1591,7 @@ static void start_gateway_http(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     /* /gateway/adopt 内嵌 join+bind 的 HTTP 客户端（约 2KB 缓冲区），默认 httpd 栈
      * (4KB) 会栈溢出并复位；给足 10KB。 */
-    cfg.stack_size = 10240;
+    cfg.stack_size = 12288;
     cfg.lru_purge_enable = true;
     httpd_handle_t srv = NULL;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
@@ -1087,13 +1604,15 @@ static void start_gateway_http(void)
     static const httpd_uri_t u_route = { .uri = "/gateway/route", .method = HTTP_POST, .handler = gw_route };
     static const httpd_uri_t u_state = { .uri = "/gateway/state", .method = HTTP_GET, .handler = gw_state };
     static const httpd_uri_t u_remove = { .uri = "/gateway/remove", .method = HTTP_POST, .handler = gw_remove };
+    static const httpd_uri_t u_register = { .uri = "/gateway/register", .method = HTTP_POST, .handler = gw_register };
     httpd_register_uri_handler(srv, &u_id);
     httpd_register_uri_handler(srv, &u_devs);
     httpd_register_uri_handler(srv, &u_adopt);
     httpd_register_uri_handler(srv, &u_route);
     httpd_register_uri_handler(srv, &u_state);
     httpd_register_uri_handler(srv, &u_remove);
-    ESP_LOGI(TAG, "gateway http on :80 (/gateway/devices /adopt /route /state /remove)");
+    httpd_register_uri_handler(srv, &u_register);
+    ESP_LOGI(TAG, "gateway http on :80 (/gateway/devices /adopt /route /state /remove /register)");
 }
 
 /* ------------------------------------------------------------------ OLED UI 状态快照 */
@@ -1154,17 +1673,21 @@ void app_main(void)
     }
     s_lock = xSemaphoreCreateMutex();
     children_load();
+    json_devs_load();
     char v[8];
     s_bound = nvs_read("tgos_lan", "bound", v, sizeof(v)) && v[0] == '1';
     if (s_bound) {
         nvs_read("tgos_lan", "key", s_key, sizeof(s_key));
         nvs_read("tgos_lan", "key_id", s_key_id, sizeof(s_key_id));
         nvs_read("tgos_lan", "pc", s_pc, sizeof(s_pc));
+        nvs_read("tgos_lan", "pc_url", s_pc_url, sizeof(s_pc_url));
+        nvs_read("tgos_lan", "pc_key", s_pc_key, sizeof(s_pc_key));
         if (s_key_id[0] == 0 && s_key[0]) {
             key_id_of(s_key, s_key_id, sizeof(s_key_id));
         }
     }
-    ESP_LOGI(TAG, "TGOS N1 %s, %s, %d children", N1_FW, s_bound ? "bound" : "unbound", s_child_count);
+    ESP_LOGI(TAG, "TGOS N1 %s, %s, %d children, %d json devices", N1_FW, s_bound ? "bound" : "unbound",
+             s_child_count, s_json_count);
 
     char ssid[33], pass[65];
     if (!nvs_read("tgos_lan", "ssid", ssid, sizeof(ssid))) {

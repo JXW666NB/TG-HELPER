@@ -1042,7 +1042,6 @@ def tgos_devices():
     return make_response(True, data={
         "devices": devs,
         "gateways": [d for d in devs if d.get("kind") == "gateway"],
-        "groups": tgos_hub.gateway_groups(),
     })
 
 
@@ -1151,7 +1150,7 @@ def tgos_gateway_release():
 
 @app.route("/api/web/iot/tgos/gateway/attach", methods=["POST"])
 def tgos_gateway_attach():
-    """把非 TGOS 设备放进网关文件夹（逻辑分组；执行仍由电脑按原协议完成）。"""
+    """把非 TGOS 设备真正迁到 N1：N1 保存设备 JSON 并按协议执行；TGH 删除本地设备。"""
     import tgos_hub
     from IOT_manager import iot_manager
     body = request.get_json(silent=True) or {}
@@ -1161,7 +1160,6 @@ def tgos_gateway_attach():
         return make_response(False, error="缺少 gateway_ip 或 name")
     dev = iot_manager.get_device(name)
     if dev is None:
-        # 也允许用 ip（如果前端只传 ip）？当前只按设备名分组
         return make_response(False, error="设备不存在: %s" % name)
     if getattr(dev, "protocol", "") == "tgos":
         return make_response(False, error="TGOS 设备请用 adopt 交给网关")
@@ -1173,7 +1171,7 @@ def tgos_gateway_attach():
 
 @app.route("/api/web/iot/tgos/gateway/detach", methods=["POST"])
 def tgos_gateway_detach():
-    """把非 TGOS 设备移出网关文件夹（恢复电脑独立卡片）。"""
+    """兼容旧接口：等价于 gateway/release（N1 返回原 JSON，TGH 恢复本地设备）。"""
     import tgos_hub
     body = request.get_json(silent=True) or {}
     gateway_ip = str(body.get("gateway_ip") or "").strip()
@@ -1184,6 +1182,46 @@ def tgos_gateway_detach():
     if not ok:
         return make_response(False, error=str(result))
     return make_response(True, data=result)
+
+
+@app.route("/api/internal/gateway/execute", methods=["POST"])
+def internal_gateway_execute():
+    """N1 回调执行接口：serial（COM 口在电脑）/MQTT（TGH 常配 localhost broker）等
+    N1 无法直接触达的协议，由 N1 保存配置并路由，电脑按原协议代发。"""
+    from IOT_manager import iot_manager
+    body = request.get_json(silent=True) or {}
+    expected = ""
+    try:
+        from config_manager import load_config
+        expected = str(load_config().get("bridge_api_key") or "")
+    except Exception:
+        expected = ""
+    if expected and str(body.get("key") or "") != expected:
+        return Response(json.dumps({"ok": 0, "error": "bad bridge key"}, ensure_ascii=False),
+                        status=403, mimetype="application/json")
+    dev = body.get("device") if isinstance(body.get("device"), dict) else {}
+    proto = str(dev.get("protocol") or "").strip()
+    params = dev.get("params") if isinstance(dev.get("params"), dict) else {}
+    msg = str(body.get("msg") or "")
+    try:
+        if proto == "udp":
+            result = iot_manager._send_udp(params.get("ip"), params.get("port"), msg)
+        elif proto == "tcp":
+            result = iot_manager._send_tcp(params.get("ip"), params.get("port"), msg)
+        elif proto == "mqtt":
+            result = iot_manager._send_mqtt(params.get("topic"), msg, params)
+        elif proto == "serial":
+            result = iot_manager._send_serial(params.get("port"), params.get("baud"), msg)
+        else:
+            result = "不支持的协议: %s" % proto
+    except Exception as exc:
+        result = "发送失败: %s" % str(exc)[:120]
+    low = str(result).lower()
+    ok = not any(x in low for x in ("失败", "failed", "错误", "error", "unavailable", "无法", "不可用", "不支持"))
+    out = {"ok": 1 if ok else 0, "result": str(result)}
+    if not ok:
+        out["error"] = str(result)
+    return Response(json.dumps(out, ensure_ascii=False), status=200, mimetype="application/json")
 
 
 @app.route("/api/web/iot/tgos/route", methods=["POST"])

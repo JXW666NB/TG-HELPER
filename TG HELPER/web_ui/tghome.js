@@ -5,7 +5,7 @@ const PAGE_TITLES={dashboard:'仪表盘',devices:'设备',sensors:'传感器',tr
 const ALL_THEMES=['darkly','cyborg','vapor','solar','superhero','flatly','litera','cosmo','minty','lumen','sandstone','yeti','pulse','united','journal','simplex','cerulean'];
 let DARK_THEMES=['darkly','cyborg','vapor','solar','superhero','dark'];
 let _mqttTimer=null, _devEditName=null, _trigEditName=null, _trigEditEnabled=true;
-let _homeData=null, _gwCache=[], _gwGroupsCache={};
+let _homeData=null, _gwCache=[];
 
 function escapeHtml(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function escAttr(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -586,8 +586,12 @@ function _tgosRow(d, mode){
                     : '<span style="color:#faa61a">未绑定</span>';
     }
   } else {
-    badge = online ? '<span style="color:#3ba55d">● 在线</span>' : '<span style="color:#ed4245">● 离线</span>';
-    if(online && kind!=='gateway') badge += keyOk ? ' <span style="color:#3ba55d">· 密钥正确</span>' : ' <span style="color:#faa61a">· 密钥异常</span>';
+    if(via && d.generic){
+      badge = '<span style="color:#3ba55d">经 N1 · 通用设备</span>';
+    } else {
+      badge = online ? '<span style="color:#3ba55d">● 在线</span>' : '<span style="color:#ed4245">● 离线</span>';
+      if(online && kind!=='gateway') badge += keyOk ? ' <span style="color:#3ba55d">· 密钥正确</span>' : ' <span style="color:#faa61a">· 密钥异常</span>';
+    }
   }
   let btns='';
   if(mode==='scan'){
@@ -607,6 +611,8 @@ function _tgosRow(d, mode){
     if(kind==='gateway'){
       btns += '<button class="btn-mini" onclick="tgosGatewayRefresh(\''+escAttr(ip)+'\')">🔄 刷新子设备</button>'
             + '<button class="btn-mini" onclick="tgosUnbind(\''+escAttr(ip)+'\')">解绑网关</button>';
+    } else if(via && d.generic){
+      btns += '<span style="font-size:11px;color:var(--muted)">设备 JSON 已迁入 N1，请在 TG Home 的 N1 文件夹里操控</span>';
     } else if(via){
       btns += _tgosLampBtns(gwIp, name)
             + '<button class="btn-mini" onclick="tgosGatewayRemove(\''+escAttr(gwIp)+'\',\''+escAttr(name)+'\')">移出网关</button>';
@@ -731,7 +737,7 @@ async function tgosUnbind(ip){
 
 // ═══════════ 网关文件夹（N1）+ 卡片拖拽（文件夹内 ↔ 电脑直连） ═══════════
 let _gwOpenIp=null, _drag=null, _toastTimer=null;
-const GW_HINT_HTML = '长按卡片左上角 <b>≡</b> 拖动：<b>拖到面板外松手</b> → 移出 N1 文件夹；TGOS 子设备交回电脑直连，其它设备恢复电脑独立卡片；点击预设按钮或输入自定义指令可直接操控。';
+const GW_HINT_HTML = '长按卡片左上角 <b>≡</b> 拖动：<b>拖到面板外松手</b> → 移出 N1 文件夹；TGOS 子设备交回电脑直连，其它设备从 N1 取回 JSON 恢复本地卡片；点击预设按钮或输入自定义指令可直接操控。';
 
 function toast(msg, isErr, isOk){
   const el=$('toast'); if(!el) return;
@@ -757,7 +763,7 @@ function folderCardHtml(f){
     <div class="gw-open-hint">📂 点击打开文件夹</div>
   </div>`;
 }
-function splitHomeDevices(devs, gateways, groups){
+function splitHomeDevices(devs, gateways){
   const gws=(gateways||[]).filter(g=>g && g.kind==='gateway');
   const gwMap=new Map(gws.map(g=>[g.ip,g]));
   const iotByGw=new Map();
@@ -768,7 +774,6 @@ function splitHomeDevices(devs, gateways, groups){
       iotByGw.get(p.gateway_ip).push(d);
     }
   }
-  const groupsObj=(groups && typeof groups==='object')?groups:{};
   const folders=gws.map(gw=>{
     const raw=Array.isArray(gw.children)?gw.children:[];
     const iotKids=iotByGw.get(gw.ip)||[];
@@ -781,26 +786,24 @@ function splitHomeDevices(devs, gateways, groups){
       const nm=String(c.name||c.ip||'').trim();
       if(!nm) continue;
       const cur=map.get(nm)||{};
+      const isJson=(c.generic===true || !!c.protocol);
+      let presets=Array.isArray(cur.presets)?cur.presets:[];
+      if(isJson && !presets.length && c.profile && Array.isArray(c.profile.controls)){
+        presets=c.profile.controls.filter(x=>x && (x.cmd||x.msg)).map(x=>({name:String(x.name||x.cmd||x.msg),msg:String(x.cmd||x.msg)}));
+      }
       map.set(nm, {
         ...cur,
         name:nm,
         kind:c.kind||cur.kind||'device',
-        device_type:cur.device_type||'complex',
-        presets:Array.isArray(cur.presets)?cur.presets:[],
-        protocol:'tgos',
+        device_type:(c.profile&&c.profile.device_type)||cur.device_type||'complex',
+        presets,
+        protocol:isJson ? (c.protocol||'json') : 'tgos',
         params:cur.params||{via:'gateway', gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, name:nm},
-        online: gw.online===true && c.online===true,
-        managed:'gateway',
+        online: isJson ? null : (gw.online===true && c.online===true),
+        managed: isJson ? 'n1json' : 'gateway',
+        generic: isJson,
         gateway_ip:gw.ip, gateway_name:gw.name||gw.ip, via:'gateway',
       });
-    }
-    // 非 TGOS 设备：逻辑挂进文件夹（执行仍由电脑按原协议完成，N1 不参与）
-    const gnames=Array.isArray(groupsObj[gw.ip])?groupsObj[gw.ip]:[];
-    for(const nm of gnames){
-      if(!nm || map.has(nm)) continue;
-      const d=(devs||[]).find(x=>x.name===nm && x.protocol!=='tgos');
-      if(!d) continue;
-      map.set(nm, {...d, online:null, managed:'pc', gateway_ip:gw.ip, gateway_name:gw.name||gw.ip});
     }
     return {
       ip:gw.ip, name:gw.name||gw.ip, kind:'gateway', fw:gw.fw||'',
@@ -823,7 +826,7 @@ function apiT(url, ms, opts={}){
     new Promise(res=>setTimeout(()=>res({success:false, _timeout:true, error:'timeout'}), ms)),
   ]);
 }
-function synthesizeGateways(devs, groups){
+function synthesizeGateways(devs){
   const map=new Map();
   for(const d of (devs||[])){
     const p=d.params||{};
@@ -833,11 +836,6 @@ function synthesizeGateways(devs, groups){
       }
     }
   }
-  for(const gwIp of Object.keys(groups||{})){
-    if(gwIp && !map.has(gwIp)){
-      map.set(gwIp, {ip:gwIp, name:gwIp, kind:'gateway', online:false, fw:'', children:[]});
-    }
-  }
   return [...map.values()];
 }
 async function fetchHomeData(){
@@ -845,20 +843,17 @@ async function fetchHomeData(){
   // 超时/失败时用上次成功的网关缓存（标记离线）或从子设备网关参数合成，避免 N1 离线时整页卡十几秒。
   const [dr, gr]=await Promise.all([api('/api/web/devices'), apiT('/api/web/iot/tgos/devices', 4000)]);
   const devs=(dr.success&&dr.data&&dr.data.devices)||[];
-  let gwList=null, groups={};
+  let gwList=null;
   if(gr && gr.success && gr.data && Array.isArray(gr.data.devices)){
     gwList=gr.data.devices.filter(d=>d && d.kind==='gateway');
-    groups=(gr.data.groups && typeof gr.data.groups==='object')?gr.data.groups:{};
     _gwCache=gwList;
-    _gwGroupsCache=groups;
   } else {
-    groups=(_gwGroupsCache && typeof _gwGroupsCache==='object')?_gwGroupsCache:{};
     gwList=(_gwCache&&_gwCache.length)
       ? _gwCache.map(g=>({...g, online:false}))
-      : synthesizeGateways(devs, groups);
+      : synthesizeGateways(devs);
   }
-  const split=splitHomeDevices(devs, gwList, groups);
-  const data={devs, gateways:gwList, groups, folders:split.folders, outer:split.outer};
+  const split=splitHomeDevices(devs, gwList);
+  const data={devs, gateways:gwList, folders:split.folders, outer:split.outer};
   _homeData=data;
   return data;
 }
@@ -895,7 +890,7 @@ function gwClose(){
 }
 function gwChildCardHtml(d, f){
   const online=d.online===true;
-  const isLocal=(d.managed==='pc' || d.protocol!=='tgos');
+  const isJson=(d.managed==='n1json' || d.generic===true || (d.managed!=='gateway' && d.protocol && d.protocol!=='tgos'));
   const presets=Array.isArray(d.presets)?d.presets:[];
   let ctrl='';
   if(d.device_type==='bool'){
@@ -906,10 +901,10 @@ function gwChildCardHtml(d, f){
   } else {
     ctrl='<span style="font-size:11px;color:var(--muted)">无预设，可发自定义指令</span>';
   }
-  const meta = isLocal
-    ? `<span class="tag">${escapeHtml(d.protocol||'pc')}</span><span class="tag">PC 代管</span>`
+  const meta = isJson
+    ? `<span class="tag">${escapeHtml(d.protocol||'json')}</span><span class="tag">经 N1</span>`
     : `<span class="tag">tgos</span><span class="tag ${online?'grn':'red'}">${online?'在线':'离线'}</span>`;
-  return `<div class="mi-card gw-child has-drag" data-gw-child="1" data-gw-ip="${escAttr(f.ip)}" data-gw-name="${escAttr(f.name)}" data-name="${escAttr(d.name)}" data-type="${escAttr(d.device_type||'complex')}" data-managed="${isLocal?'pc':'gateway'}">
+  return `<div class="mi-card gw-child has-drag" data-gw-child="1" data-gw-ip="${escAttr(f.ip)}" data-gw-name="${escAttr(f.name)}" data-name="${escAttr(d.name)}" data-type="${escAttr(d.device_type||'complex')}" data-managed="${isJson?'n1json':'gateway'}">
     ${dragHandleHtml()}
     <div class="mi-ic">${devIcon(d)}</div>
     <div class="mi-name">${escapeHtml(d.name)}</div>
@@ -940,8 +935,8 @@ function gwRenderPanel(){
       <button class="gw-close" title="关闭" onclick="gwClose()">✕</button>
     </div>
     <div class="gw-hint" id="gwHint">${GW_HINT_HTML}</div>
-    <div class="gw-grid" id="gwGrid">${kids.length ? kids.map(d=>gwChildCardHtml(d,f)).join('') : '<div class="gw-empty">文件夹里暂时没有设备<br><span style="font-size:11.5px">把外面的设备卡片拖到 N1 文件夹卡片上，就能放进 N1 文件夹</span></div>'}</div>
-    <div class="gw-foot">TGOS 子设备由 N1 入网 / 密钥 / 转发控制；非 TGOS 设备挂入文件夹后仍由电脑执行指令。</div>`;
+    <div class="gw-grid" id="gwGrid">${kids.length ? kids.map(d=>gwChildCardHtml(d,f)).join('') : '<div class="gw-empty">文件夹里暂时没有设备<br><span style="font-size:11.5px">把外面的设备卡片拖到 N1 文件夹卡片上，就能交给 N1 管理</span></div>'}</div>
+    <div class="gw-foot">TGOS 子设备由 N1 入网 / 密钥 / 转发；非 TGOS 设备把 JSON 配置迁到 N1，由 N1 按协议执行（UDP/TCP 直发；serial/MQTT 回调电脑代发）。</div>`;
 }
 async function gwChildControl(btn, cmd){
   const card=btn.closest('.gw-child'); if(!card) return;
@@ -975,7 +970,7 @@ async function gwChildCustom(btn){
   const managed=card.dataset.managed||'gateway';
   if(msg){ msg.className='gw-child-msg'; msg.textContent='正在发送「'+cmd+'」…'; }
   let r;
-  if(dtype==='bool' && managed==='gateway'){
+  if(dtype==='bool' && (managed==='gateway'||managed==='n1json')){
     r=await api('/api/web/iot/tgos/route',{method:'POST',body:JSON.stringify({gateway_ip:gwIp,name,cmd})});
     if(r.success){ if(msg){ msg.className='gw-child-msg ok'; msg.textContent='已发送：'+cmd; } }
     else { if(msg){ msg.className='gw-child-msg err'; msg.textContent=r.error||'发送失败'; } }
@@ -988,29 +983,27 @@ async function gwChildCustom(btn){
   else { toast('发送失败：'+((r&&r.error)||''), true); }
 }
 async function gwAdoptDevice(gwIp, name, protocol, ip){
-  const isLocal=protocol!=='tgos';
-  if(!isLocal && !ip){ toast('设备「'+name+'」缺少 IP，无法交给 N1', true); return; }
-  toast(isLocal ? '正在把「'+name+'」放进 N1 文件夹（电脑代管）…' : '正在把「'+name+'」交给 N1 管理…');
-  const r=isLocal
+  const isJson=protocol!=='tgos';
+  if(!isJson && !ip){ toast('设备「'+name+'」缺少 IP，无法交给 N1', true); return; }
+  toast(isJson ? '正在把「'+name+'」的 JSON 配置迁到 N1…' : '正在把「'+name+'」交给 N1 管理…');
+  const r=isJson
     ? await api('/api/web/iot/tgos/gateway/attach',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, name})})
     : await api('/api/web/iot/tgos/adopt',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, ip})});
-  if(!r.success){ toast((isLocal?'放进文件夹失败：':'交给 N1 失败：')+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
+  if(!r.success){ toast((isJson?'迁移到 N1 失败：':'交给 N1 失败：')+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
   await refreshHomeViews();
   const gw=(_homeData&&_homeData.folders||[]).find(f=>f.ip===gwIp);
-  toast(isLocal
-    ? '✅ 「'+name+'」已放进 '+(gw?gw.name:gwIp)+' 文件夹（电脑代管）'
+  toast(isJson
+    ? '✅ 「'+name+'」的 JSON 已迁到 '+(gw?gw.name:gwIp)+'，由 N1 执行'
     : '✅ 「'+name+'」已交给 '+(gw?gw.name:gwIp)+' 管辖', false, true);
 }
 async function gwReleaseChild(gwIp, name, managed){
-  const isLocal=(managed==='pc');
-  toast(isLocal ? '正在把「'+name+'」移出 N1 文件夹…' : '正在把「'+name+'」交回电脑直接管辖…');
-  const r=isLocal
-    ? await api('/api/web/iot/tgos/gateway/detach',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, name})})
-    : await api('/api/web/iot/tgos/gateway/release',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, name})});
-  if(!r.success){ toast((isLocal?'移出失败：':'交回电脑失败：')+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
+  toast('正在把「'+name+'」移出 N1 文件夹…');
+  const r=await api('/api/web/iot/tgos/gateway/release',{method:'POST',body:JSON.stringify({gateway_ip:gwIp, name})});
+  if(!r.success){ toast('移出失败：'+(r.error||'未知错误'), true); await refreshHomeViews(); return; }
   await refreshHomeViews();
-  toast(isLocal
-    ? '✅ 「'+name+'」已移出 N1 文件夹，恢复电脑独立卡片'
+  const restored=!!(r.data && (r.data.restored || r.data.json));
+  toast(restored
+    ? '✅ 「'+name+'」已移出 N1，设备 JSON 已恢复到电脑'
     : '✅ 「'+name+'」已交回电脑直接管辖，可在外面卡片继续控制', false, true);
 }
 
@@ -1043,7 +1036,7 @@ function dragUpdateChildVisual(d, x, y){
   if(hint){
     hint.classList.toggle('gw-hint-out', outside);
     hint.innerHTML = outside
-      ? '松手 → <b>移出「'+escapeHtml(d.card.dataset.gwName||'N1')+'」文件夹</b>（TGOS 交回电脑直连 / 其它恢复电脑独立卡片）'
+      ? '松手 → <b>移出「'+escapeHtml(d.card.dataset.gwName||'N1')+'」文件夹</b>（TGOS 交回电脑直连 / 其它取回 JSON 恢复本地卡片）'
       : '拖到<b>面板外</b>松手 → 移出 N1 文件夹；面板内松手 = 取消';
   }
   if(d.ghost) d.ghost.classList.toggle('gw-ghost-release', outside);
@@ -1065,7 +1058,7 @@ function dragStart(){
   document.body.classList.add('gw-dragging');
   if(d.kind==='outer'){
     const tip=$('gwDragTip');
-    if(tip){ tip.textContent='拖到 N1 文件夹卡片上松手 → 放进 N1 文件夹（TGOS 交给 N1；其它设备由电脑代管；拖到别处取消）'; tip.classList.add('show'); }
+    if(tip){ tip.textContent='拖到 N1 文件夹卡片上松手 → 交给 N1 管理（TGOS 真正接管；其它设备把 JSON 迁到 N1；拖到别处取消）'; tip.classList.add('show'); }
   } else {
     dragUpdateChildVisual(d, d.startX, d.startY);
   }
