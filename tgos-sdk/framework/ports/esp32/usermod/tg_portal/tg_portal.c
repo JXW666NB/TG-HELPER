@@ -3814,6 +3814,9 @@ static char app_list[2560];
     unsigned sr_chunks = 0, sr_loud = 0;
     int sr_level = 0;
     tg_sr_audio_stats(&sr_chunks, &sr_loud, &sr_level);
+    unsigned in_polls = 0, in_err = 0, in_raw = 0, in_ev = 0, in_f1 = 0, in_f2 = 0;
+    int in_age = -1;
+    tg_input_stats(&in_polls, &in_err, &in_raw, &in_ev, &in_f1, &in_f2, &in_age);
     char body[2048];      /* the JSON has grown past 896 bytes; snprintf truncates silently */
     int n = snprintf(body, sizeof(body),
         "{\"ok\":%d,\"gesture\":\"%s\",\"gesture_ok\":%d,\"page\":\"%s\",\"page_ok\":%d,"
@@ -3825,6 +3828,7 @@ static char app_list[2560];
         "\"draw\":{\"frames\":%d,\"fps\":%d.%d},"
         "\"sel\":%d,\"slots\":%d,\"app_req\":\"%s\","
         "\"wake\":{\"en\":%d,\"score\":%.2f,\"rms\":%d},"
+        "\"in\":{\"poll\":%u,\"err\":%u,\"raw\":%u,\"ev\":%u,\"f1\":%u,\"f2\":%u,\"age_ms\":%d},"
         "\"ai\":{\"got\":%d,\"asr\":%d,\"err\":%d,\"reply\":%d,\"tls\":%d,\"year\":%d,\"tts_ms\":%d,\"tts_b\":%d,\"wav_rate\":%d,\"codec_rate\":%d,\"rec_peak\":%d,\"rec_mean\":%d,\"vad_floor\":%d,\"vad_thr\":%d,\"tts_err\":\"%s\"},"
         "\"diag\":{\"uptime_ms\":%d,\"heap_free\":%d,\"heap_min\":%d,"
         "\"shell_stack\":%d,\"frames\":%d,\"requests\":%d,\"probes\":%d,\"hits\":%d,\"hit_score\":%d,\"hit_rms\":%d,\"floor\":%d,"
@@ -3845,6 +3849,7 @@ static char app_list[2560];
         tg_shell_selection(), tg_shell_slots(),
         app,
         (int)tg_shell_wake_on(), (double)w_score, w_rms,
+        in_polls, in_err, in_raw, in_ev, in_f1, in_f2, in_age,
         a_got, a_asr, a_err, a_reply, tg_ai_diag_tls(), tg_ai_year(),
         tg_ai_diag_tts_ms(), tg_ai_diag_tts_bytes(),
         tg_ai_diag_tts_rate(), tg_ai_diag_codec_rate(),

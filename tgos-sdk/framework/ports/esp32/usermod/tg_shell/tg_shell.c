@@ -171,7 +171,7 @@ static int64_t s_apps_empty_us;
 /* menu page transition: slide the outgoing icon out and the new one in */
 #define MENU_ANIM_MS 320
 /* how long a BACK is ignored after a forward (the hand withdrawing) */
-#define FORWARD_BACK_GUARD_MS 500
+#define FORWARD_BACK_GUARD_MS 300   /* measured: 500/1200 made confirm -> back feel dead; see PITFALLS 9 */
 static volatile int s_menu_prev;
 static volatile int s_menu_dir = 1;
 static volatile int64_t s_menu_anim_us = -1000000;

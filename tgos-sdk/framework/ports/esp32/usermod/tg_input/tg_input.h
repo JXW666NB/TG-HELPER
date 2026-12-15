@@ -32,3 +32,8 @@ bool tg_input_ready(void);
 #endif
 
 i2c_master_bus_handle_t tg_input_i2c_bus(void);
+
+/* Sampler diagnostics for /ctl: poll attempts, I2C read errors, raw non-zero
+ * flag reads, accepted events, last raw flags and their age. Any out pointer may be NULL. */
+void tg_input_stats(unsigned *polls, unsigned *errs, unsigned *raw, unsigned *events,
+                    unsigned *f1, unsigned *f2, int *age_ms);

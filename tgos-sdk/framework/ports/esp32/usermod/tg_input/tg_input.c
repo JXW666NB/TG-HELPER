@@ -78,6 +78,12 @@ static int64_t s_last_open_try_ms;
 static volatile char s_gest[GEST_LEN];
 static volatile uint32_t s_gest_seq;
 static volatile int64_t s_gest_us;
+/* Diagnostics: why a gesture did or did not reach the shell. The sampler and the
+ * shell share core 1, so poll/raw/event counts tell "sensor never saw it" apart
+ * from "shell ate it". */
+static volatile unsigned s_stat_polls, s_stat_err, s_stat_raw, s_stat_ev;
+static volatile uint8_t s_stat_f1, s_stat_f2;
+static volatile int64_t s_stat_raw_us;
 static portMUX_TYPE s_gest_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_task_run;
 static TaskHandle_t s_task;
@@ -747,11 +753,28 @@ static void input_task(void *arg)
                 input_open_err();        /* internally throttled */
             } else {
                 uint8_t f1 = 0, f2 = 0;
-                if (paj7620_read_flags(&f1, &f2) == ESP_OK) {
-                    const char *g = canonical_name(paj7620_gesture_name(f1, f2));
-                    if (g != NULL) {
-                        evt_push(g);
+                s_stat_polls++;
+                esp_err_t rerr = paj7620_read_flags(&f1, &f2);
+                if (rerr != ESP_OK) {
+                    /* PAJ7620 shares I2C with the ES8311 codec; a failed read must not
+                     * drop a gesture whose flag is already latched. One quick retry. */
+                    vTaskDelay(1);
+                    rerr = paj7620_read_flags(&f1, &f2);
+                }
+                if (rerr == ESP_OK) {
+                    if (f1 || f2) {
+                        s_stat_raw++;
+                        s_stat_f1 = f1;
+                        s_stat_f2 = f2;
+                        s_stat_raw_us = esp_timer_get_time();
+                        const char *g = canonical_name(paj7620_gesture_name(f1, f2));
+                        if (g != NULL) {
+                            evt_push(g);
+                            s_stat_ev++;
+                        }
                     }
+                } else {
+                    s_stat_err++;
                 }
             }
         }
@@ -768,7 +791,10 @@ static void input_task_start(void)
         return;
     }
     s_task_run = true;
-    if (xTaskCreatePinnedToCore(input_task, "tg_input", 4096, NULL, 4, &s_task, 1) != pdPASS) {
+    /* Priority 6, above the shell (5): at 4 the sampler was starved while the shell
+     * redrew, so hand gestures arrived late or not at all (measured PITFALLS 9,
+     * commit c6f8e5b). The revert 493dd4b set it back to 4 and it stayed lost. */
+    if (xTaskCreatePinnedToCore(input_task, "tg_input", 4096, NULL, 6, &s_task, 1) != pdPASS) {
         s_task_run = false;
         s_task = NULL;
         ESP_LOGE(TAG, "input task create failed");
@@ -779,6 +805,18 @@ static void input_task_start(void)
 const char *tg_input_poll(void)
 {
     return evt_pop();
+}
+
+void tg_input_stats(unsigned *polls, unsigned *errs, unsigned *raw, unsigned *events,
+                    unsigned *f1, unsigned *f2, int *age_ms)
+{
+    if (polls) *polls = s_stat_polls;
+    if (errs) *errs = s_stat_err;
+    if (raw) *raw = s_stat_raw;
+    if (events) *events = s_stat_ev;
+    if (f1) *f1 = s_stat_f1;
+    if (f2) *f2 = s_stat_f2;
+    if (age_ms) *age_ms = (s_stat_raw_us != 0) ? (int)((esp_timer_get_time() - s_stat_raw_us) / 1000) : -1;
 }
 
 bool tg_input_ready(void)
