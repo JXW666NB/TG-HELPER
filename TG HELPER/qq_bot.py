@@ -13,6 +13,7 @@ import requests
 import websocket
 import os
 from config import config
+from qq_message_utils import build_reply_segments, parse_message_to_segments
 
 
 class QQBotHandler:
@@ -170,7 +171,7 @@ class QQBotHandler:
                         display_text += "\n用户发送了图片：\n" + numbered
 
                 self.gui.display_user_message(display_text, source="qq")
-                self.message_queue.put((msg_type, user_id, group_id, display_text, is_companion))
+                self.message_queue.put((msg_type, user_id, group_id, display_text, is_companion, sender_name))
                 if not self.processing:
                     self._process_next_message()
 
@@ -296,10 +297,10 @@ class QQBotHandler:
             self.processing = False
             return
         self.processing = True
-        msg_type, user_id, group_id, text, is_companion = self.message_queue.get()
-        threading.Thread(target=self._process_ai, args=(msg_type, user_id, group_id, text, is_companion), daemon=True).start()
+        msg_type, user_id, group_id, text, is_companion, sender_name = self.message_queue.get()
+        threading.Thread(target=self._process_ai, args=(msg_type, user_id, group_id, text, is_companion, sender_name), daemon=True).start()
 
-    def _process_ai(self, msg_type, user_id, group_id, text, is_companion=False):
+    def _process_ai(self, msg_type, user_id, group_id, text, is_companion=False, sender_name=""):
         try:
             try:
                 from permissions import is_owner_qq
@@ -311,7 +312,7 @@ class QQBotHandler:
                         chat=f"QQ群({group_id})" if msg_type == "group" else f"QQ私聊({user_id})",
                         is_owner=_is_owner, is_group=(msg_type == "group"))
                     if _cmd_reply:
-                        self._send_reply(msg_type, user_id, group_id, _cmd_reply)
+                        self._send_reply(msg_type, user_id, group_id, _cmd_reply, sender_name)
                         self.gui.display_assistant_message(f"[QQ指令] {_cmd_reply}", source="qq")
                         return
             except Exception as _ce:
@@ -326,9 +327,9 @@ class QQBotHandler:
                         target_id = user_id if msg_type == 'private' else group_id
                         voice_result = self.gui.tools.send_text_voice(msg_type, target_id, message)
                         if voice_result.startswith("ERROR"):
-                            self._send_reply(msg_type, user_id, group_id, str(message))
+                            self._send_reply(msg_type, user_id, group_id, str(message), sender_name)
                     else:
-                        self._send_reply(msg_type, user_id, group_id, str(message))
+                        self._send_reply(msg_type, user_id, group_id, str(message), sender_name)
                     # 显示消息，但不再手动写入短期记忆（Agent 内部会自动写入）
                     display_text = f"[QQ回复] {message}"
                     self.gui.display_assistant_message(display_text, source="qq")
@@ -344,7 +345,7 @@ class QQBotHandler:
                 from workflow_narrator import WorkflowNarrator
 
                 def _workflow_send(text):
-                    self._send_reply(msg_type, user_id, group_id, text)
+                    self._send_reply(msg_type, user_id, group_id, text, sender_name)
                     try:
                         self.gui.display_assistant_message(f"[QQ工作流] {text}", source="qq")
                     except Exception:
@@ -378,20 +379,17 @@ class QQBotHandler:
                 self.gui.agent.system_output_callback = original_system_callback
         except Exception as e:
             error_msg = f"AI 处理出错: {e}"
-            self._send_reply(msg_type, user_id, group_id, error_msg)
+            self._send_reply(msg_type, user_id, group_id, error_msg, sender_name)
             self.gui.display_assistant_message(f"[QQ回复] {error_msg}", source="qq")
             # 错误信息仍需写入短期记忆，便于排查
             self.gui.memory.add_short_term("assistant", f"[QQ错误] {error_msg}")
         finally:
             self._process_next_message()
 
-    def _send_reply(self, msg_type, user_id, group_id, message):
+    def _send_reply(self, msg_type, user_id, group_id, message, sender_name=""):
         if not self.ws or not self.running:
             return
-        message_segments = self._parse_message_to_segments(message)
-        if msg_type == 'group' and user_id:
-            at_segment = {"type": "at", "data": {"qq": str(user_id)}}
-            message_segments.insert(0, at_segment)
+        message_segments = build_reply_segments(message, msg_type, user_id, sender_name)
         action = 'send_private_msg' if msg_type == 'private' else 'send_group_msg'
         url = config.napcat_http_url.rstrip('/') + f"/{action}"
         params = {'message': message_segments}
@@ -413,47 +411,4 @@ class QQBotHandler:
             print(f"发送回复失败: {e}")
 
     def _parse_message_to_segments(self, message):
-        segments = []
-        pattern = r'\[(IMAGE|FILE|AT|VOICE|FACE):([^\]]+)\]'
-        last_end = 0
-        for match in re.finditer(pattern, message):
-            start, end = match.span()
-            if start > last_end:
-                text_part = message[last_end:start]
-                if text_part:
-                    segments.append({"type": "text", "data": {"text": text_part}})
-            tag, value = match.groups()
-            if tag == "IMAGE":
-                abs_path = os.path.abspath(os.path.expanduser(value))
-                if os.path.isfile(abs_path):
-                    segments.append({"type": "image", "data": {"file": abs_path}})
-                else:
-                    segments.append({"type": "text", "data": {"text": f"[图片文件不存在: {value}]"}})
-            elif tag == "FILE":
-                abs_path = os.path.abspath(os.path.expanduser(value))
-                if os.path.isfile(abs_path):
-                    segments.append({"type": "file", "data": {"file": abs_path}})
-                else:
-                    segments.append({"type": "text", "data": {"text": f"[文件不存在: {value}]"}})
-            elif tag == "AT":
-                segments.append({"type": "at", "data": {"qq": value}})
-            elif tag == "VOICE":
-                abs_path = os.path.abspath(os.path.expanduser(value))
-                if os.path.isfile(abs_path):
-                    segments.append({"type": "record", "data": {"file": abs_path}})
-                else:
-                    segments.append({"type": "text", "data": {"text": f"[语音文件不存在: {value}]"}})
-            elif tag == "FACE":
-                try:
-                    face_id = int(value)
-                    segments.append({"type": "face", "data": {"id": face_id}})
-                except:
-                    segments.append({"type": "text", "data": {"text": f"[无效表情ID: {value}]"}})
-            last_end = end
-        if last_end < len(message):
-            remaining = message[last_end:]
-            if remaining:
-                segments.append({"type": "text", "data": {"text": remaining}})
-        if not segments:
-            segments.append({"type": "text", "data": {"text": message}})
-        return segments
+        return parse_message_to_segments(message)

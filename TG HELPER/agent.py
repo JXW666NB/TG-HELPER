@@ -446,6 +446,7 @@ class AIAgent:
 - 可拆分的子任务用 spawn_subagent(agent_type="auto", task="具体任务")；简单任务不要开子 Agent。
 - 展示图片用 show_image(path)。
 - 发 QQ 消息用 send_to(target_type, target_id, content)；发微信消息用 send_wechat_message(target, content)，target 是微信群名/联系人备注，留空为当前会话；发微信图片用 send_wechat_image(target, image_path, message)，发微信文件用 send_wechat_file(target, file_path, message)。用户要求发文件/图片时，必须实际调用工具，不能只在回复文字里说“已发送”。
+- QQ 里真正 @ 人：在 send_to 的 content 或群聊回复正文里写 `[AT:QQ号]` 或 `[CQ:at,qq=QQ号]`（@全体用 `[AT:all]` / `[CQ:at,qq=all]`）；纯文本 `@昵称` 只是普通文字、不会真正 @ 到人。群聊自动回复会自动 @ 提问者，正文不要重复写 `@提问者昵称`；`[CQ:at,...]` 会被 TGH 转成 at 段，不会原样显示。
 - 查看某个 QQ/微信群聊或私聊的聊天记录：QQ 用 read_qq_chat_history(target_type, target_id, count)，微信用 read_wechat_chat_history(target, count)；只读，仅主人可用。
 - 查看自己的 QQ/微信聊天列表：QQ 用 list_qq_chats(kind, limit, with_activity)，微信用 list_wechat_chats(kind, limit, with_activity)；with_activity=True 会附带每个群最新消息时间。发 QQ 空间说说是 post_qq_zone(content, images, ugc_right)。这些工具仅主人可用。
 
@@ -2123,4 +2124,3 @@ class AIAgent:
         if iteration >= max_iterations:
             self.system_output_callback("任务步骤过多，已自动停止。请简化您的需求。")
             self.memory.add_short_term("系统消息", "任务步骤过多，已自动停止。")
-

@@ -21,6 +21,7 @@ from datetime import datetime
 from openai import OpenAI, OpenAIError
 from config import config
 from skill_manager import SkillManager
+from qq_message_utils import parse_message_to_segments
 
 
 def _deepseek_sdk_params(model_name):
@@ -2513,7 +2514,14 @@ CPU使用率: {cpu_percent}%
         return self.send_voice(target_type, target_id, music_url)
 
     def send_to(self, target_type: str, target_id: str, content: str):
-        """向QQ发送消息（支持文本、图片、文件、语音、表情）"""
+        """向QQ发送消息（支持文本、图片、文件、语音、表情、@成员）
+
+        content 特殊标记：
+        - @某人：`[AT:QQ号]` 或 `[CQ:at,qq=QQ号]`（@全体：`[AT:all]` / `[CQ:at,qq=all]`）
+        - 图片 `[IMAGE:本地路径]`、文件 `[FILE:本地路径]`、语音 `[VOICE:本地路径]`、表情 `[FACE:id]`
+        注意：直接写纯文本 `@昵称` 只是普通文字，QQ 不会真正 @ 到人；群聊自动回复已自动 @ 提问者，
+        正文不要再重复写 `@昵称`。
+        """
         if not config.napcat_http_url:
             return "ERROR: NapCat HTTP 地址未配置"
         segments = self._parse_message_to_segments(content)
@@ -2591,48 +2599,7 @@ CPU使用率: {cpu_percent}%
 
     def _parse_message_to_segments(self, message):
         """将包含特殊标记的字符串解析为消息段数组"""
-        segments = []
-        pattern = r'\[(IMAGE|FILE|VOICE|FACE):([^\]]+)\]'
-        last_end = 0
-        for match in re.finditer(pattern, message):
-            start, end = match.span()
-            if start > last_end:
-                text_part = message[last_end:start]
-                if text_part:
-                    segments.append({"type": "text", "data": {"text": text_part}})
-            tag, value = match.groups()
-            if tag == "IMAGE":
-                abs_path = os.path.abspath(os.path.expanduser(value))
-                if os.path.isfile(abs_path):
-                    segments.append({"type": "image", "data": {"file": abs_path}})
-                else:
-                    segments.append({"type": "text", "data": {"text": f"[图片文件不存在: {value}]"}})
-            elif tag == "FILE":
-                abs_path = os.path.abspath(os.path.expanduser(value))
-                if os.path.isfile(abs_path):
-                    segments.append({"type": "file", "data": {"file": abs_path}})
-                else:
-                    segments.append({"type": "text", "data": {"text": f"[文件不存在: {value}]"}})
-            elif tag == "VOICE":
-                abs_path = os.path.abspath(os.path.expanduser(value))
-                if os.path.isfile(abs_path):
-                    segments.append({"type": "record", "data": {"file": abs_path}})
-                else:
-                    segments.append({"type": "text", "data": {"text": f"[语音文件不存在: {value}]"}})
-            elif tag == "FACE":
-                try:
-                    face_id = int(value)
-                    segments.append({"type": "face", "data": {"id": face_id}})
-                except:
-                    segments.append({"type": "text", "data": {"text": f"[无效表情ID: {value}]"}})
-            last_end = end
-        if last_end < len(message):
-            remaining = message[last_end:]
-            if remaining:
-                segments.append({"type": "text", "data": {"text": remaining}})
-        if not segments:
-            segments.append({"type": "text", "data": {"text": message}})
-        return segments
+        return parse_message_to_segments(message)
 
     # ==================== 物联网设备管理 ====================
     def query_devices(self):

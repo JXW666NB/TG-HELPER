@@ -10,7 +10,7 @@
 - send_text_voice(target_type, target_id, text, voice="zh-CN-XiaoxiaoNeural"): 将文本合成为语音并发送到QQ（组合工具）。
 - send_music_as_voice(target_type, target_id, music_url): 从网络下载音乐并以语音形式发送到QQ（直接使用URL）。
 【QQ消息发送】
-- send_to(target_type, target_id, content): 向指定QQ号或群号发送消息（支持文本、图片、文件、语音、表情）。content 支持特殊标记：[IMAGE:path]、[FILE:path]、[VOICE:path]、[FACE:id]。示例：send_to("group", "123456", "大家好！[IMAGE:C:/pic.jpg][FACE:14]")
+- send_to(target_type, target_id, content): 向指定QQ号或群号发送消息（支持文本、图片、文件、语音、表情、@成员）。content 支持特殊标记：[AT:QQ号]（或 OneBot 写法 [CQ:at,qq=QQ号]；@全体 [AT:all]）、[IMAGE:path]、[FILE:path]、[VOICE:path]、[FACE:id]。示例：send_to("group", "123456", "[AT:2123300961] 开发者，@到你了 [IMAGE:C:/pic.jpg][FACE:14]")
 【QQ聊天列表 / 聊天记录 / QQ空间】
 - list_qq_chats(kind="all", limit=200)：列出 QQ 群/好友；kind=all/groups/friends。
 - read_qq_chat_history(target_type, target_id, count=50)：读取 QQ 群或私聊最近记录；target_type=group/private，target_id 支持群号/QQ号/群名/昵称，count 1-300。
@@ -20,3 +20,4 @@
 - 发送文件需配置 NapCat HTTP 地址和 Access Token。
 - recall_message 使用 "last" 时，会撤回自己发送的最新一条消息。
 - 好友/群申请功能依赖 NapCat API，需确保权限。
+- **@ 成员必须用 `[AT:QQ号]` 或 `[CQ:at,qq=QQ号]`**（TGH 会转成真正的 at 消息段；直接写纯文本 `@昵称` 或把 CQ 码放在不支持的地方都只会显示成普通文字）。群聊自动回复会自动 @ 提问者，正文不要重复写 `@提问者昵称`，否则会出现 `@JXW@JXW ...`。
