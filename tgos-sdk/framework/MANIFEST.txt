@@ -134,6 +134,8 @@ ports/esp32/usermod/tg_audio/tg_audio_out.h
 ports/esp32/usermod/tg_ble/micropython.cmake
 ports/esp32/usermod/tg_ble/tg_ble.h
 ports/esp32/usermod/tg_board/micropython_l2.cmake
+ports/esp32/usermod/tg_board/minimp3.LICENSE.txt
+ports/esp32/usermod/tg_board/minimp3.h
 ports/esp32/usermod/tg_board/tg_ai_ca.h
 ports/esp32/usermod/tg_board/tg_board.h
 ports/esp32/usermod/tg_board/tg_board_l2.h
@@ -145,6 +147,8 @@ ports/esp32/usermod/tg_board/tg_l2_audio.c
 ports/esp32/usermod/tg_board/tg_l2_audio.h
 ports/esp32/usermod/tg_board/tg_l2_lamp.c
 ports/esp32/usermod/tg_board/tg_l2_lamp.h
+ports/esp32/usermod/tg_board/tg_l2_music.c
+ports/esp32/usermod/tg_board/tg_l2_music.h
 ports/esp32/usermod/tg_board/tg_l2_ui.c
 ports/esp32/usermod/tg_board/tg_l2_ui.h
 ports/esp32/usermod/tg_board/tg_l2_wake.c
