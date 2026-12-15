@@ -37,6 +37,7 @@
 #include "tg_l2_audio.h"
 #include "tg_l2_lamp.h"
 #include "tg_l2_ui.h"
+#include "tg_l2_music.h"
 #include "tg_ai_ca.h"
 #include "mbedtls/platform.h"
 #include "esp_timer.h"
@@ -51,6 +52,7 @@ static const char *TAG = "tg_ai";
 #define PC_HOST_DEFAULT "192.168.137.1"
 #define PC_PORT_DEFAULT 5002
 #define REC_RATE 16000
+#define PLAY_RATE 32000   /* I2S output rate (music/TTS/boot tone) */
 #define REC_MAX_SAMPLES (REC_RATE * 6)
 #define CHAT_ROUNDS_MAX 8
 
@@ -563,7 +565,9 @@ static const char *TOOLS_JSON =
     "}}},{\"type\":\"function\",\"function\":{\"name\":\"pc_delegate\",\"de"
     "scription\":\"把任务交给电脑（TG Home 智能体）执行，例如打开程序、查资料、发文件\",\"parameters\":{"
     "\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"de"
-    "scription\":\"交给电脑执行的自然语言任务\"}},\"required\":[\"task\"]}}}]";
+    "scription\":\"交给电脑执行的自然语言任务\"}},\"required\":[\"task\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"music_play\",\"description\":\"在线搜索并播放一首歌（按歌名/歌手搜索，自动选择可播放的结果，后台播放；用户想听歌/播放某首歌时调用）\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"要搜索的歌名，可带歌手，如 晴天 周杰伦\"}},\"required\":[\"query\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"music_control\",\"description\":\"控制正在播放的音乐：pause 暂停、resume 继续、toggle 暂停/继续切换、stop 停止、status 查询状态\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"toggle\",\"stop\",\"status\"],\"description\":\"要执行的操作\"}},\"required\":[\"action\"]}}}]";
 
 static char *exec_lamp_control(const char *args)
 {
@@ -611,6 +615,60 @@ static char *exec_lamp_state(const char *args)
              "{\"power\":%d,\"brightness\":%d,\"angle\":%d,\"color\":\"%s\"}",
              power, brightness, angle, color ? color : "warm");
     return strdup(buf);
+}
+
+static char *exec_music_play(const char *args)
+{
+    cJSON *root = cJSON_Parse(args ? args : "{}");
+    const cJSON *q = root ? cJSON_GetObjectItem(root, "query") : NULL;
+    char *out = NULL;
+    if (!cJSON_IsString(q) || q->valuestring == NULL || q->valuestring[0] == 0) {
+        out = strdup("{\"ok\":false,\"error\":\"missing query\"}");
+    } else {
+        const bool ok = tg_l2_music_play(q->valuestring);
+        char title[96] = "";
+        char artist[48] = "";
+        int st = TG_MUSIC_STOPPED;
+        tg_l2_music_status(title, sizeof(title), artist, sizeof(artist), &st);
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", ok);
+        cJSON_AddNumberToObject(res, "state", st);
+        cJSON_AddStringToObject(res, "title", title);
+        cJSON_AddStringToObject(res, "artist", artist);
+        if (!ok) {
+            cJSON_AddStringToObject(res, "error", "no playable result (VIP/copyright songs may be unavailable)");
+        }
+        out = cJSON_PrintUnformatted(res);
+        cJSON_Delete(res);
+    }
+    if (root != NULL) {
+        cJSON_Delete(root);
+    }
+    return out;
+}
+
+static char *exec_music_control(const char *args)
+{
+    cJSON *root = cJSON_Parse(args ? args : "{}");
+    const cJSON *a = root ? cJSON_GetObjectItem(root, "action") : NULL;
+    const char *action = (cJSON_IsString(a) && a->valuestring != NULL) ? a->valuestring : "status";
+    int st = tg_l2_music_control(action);
+    char title[96] = "";
+    char artist[48] = "";
+    tg_l2_music_status(title, sizeof(title), artist, sizeof(artist), &st);
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "ok", strcmp(action, "status") == 0 || st == TG_MUSIC_PLAYING ||
+                                   st == TG_MUSIC_PAUSED || strcmp(action, "stop") == 0);
+    cJSON_AddStringToObject(res, "action", action);
+    cJSON_AddNumberToObject(res, "state", st);
+    cJSON_AddStringToObject(res, "title", title);
+    cJSON_AddStringToObject(res, "artist", artist);
+    char *out = cJSON_PrintUnformatted(res);
+    cJSON_Delete(res);
+    if (root != NULL) {
+        cJSON_Delete(root);
+    }
+    return out;
 }
 
 /* ================= PC 传话链路（照搬智能眼镜 tg_shell 的 pc_link 机制） =================
@@ -995,7 +1053,8 @@ static char *chat_with_tools(const char *user_text)
                             "5.思考最激进方案与最保守方案\n"
                             "6.统一采用最保守最稳定方案编写代码（特殊要求遵守用户请求）\n\n"
                             "输出要求：回答要短、口语化，像面对面说话，一次只讲一两句关键内容；要用换行把不同的意思分到不同行，让屏幕上更好读；禁止使用 Markdown（不要用 **、#、- 列表、表格、代码块等标记）；不要主动介绍自己的运行环境、设备功能或能力清单，用户问起再简单回答。\n"
-                            "台灯工具：需要改变台灯状态（开关 / 亮度 / 角度 / 颜色）时必须先调用 lamp_control，不能只用文字答应；角度 0 度是抬到最高，180 度是降到最低，不确定当前角度时先调用 lamp_state 查询；要做连续动作（比如跳舞）就连续多次调用 lamp_control 改变角度；需要电脑做事时调用 pc_delegate。");
+                            "台灯工具：需要改变台灯状态（开关 / 亮度 / 角度 / 颜色）时必须先调用 lamp_control，不能只用文字答应；角度 0 度是抬到最高，180 度是降到最低，不确定当前角度时先调用 lamp_state 查询；要做连续动作（比如跳舞）就连续多次调用 lamp_control 改变角度；需要电脑做事时调用 pc_delegate。\n"
+                            "音乐工具：用户想听歌 / 播放某首歌（如“放一首晴天”“播放周杰伦的稻香”）时必须调用 music_play(query=歌名)，不能只用文字答应；暂停 / 继续 / 停止 / 切换音乐调用 music_control(action=pause/resume/stop/toggle)；音乐由台灯在线搜索并后台播放，说话时自动压低音量，录音时自动暂停。");
     if (hist_empty) {
         cJSON_AddItemToArray(messages, sys);
     } else {
@@ -1100,6 +1159,10 @@ static char *chat_with_tools(const char *user_text)
                 result = exec_lamp_state(astr);
             } else if (strcmp(nstr, "pc_delegate") == 0) {
                 result = exec_pc_delegate(astr);
+            } else if (strcmp(nstr, "music_play") == 0) {
+                result = exec_music_play(astr);
+            } else if (strcmp(nstr, "music_control") == 0) {
+                result = exec_music_control(astr);
             } else {
                 result = strdup("{\"ok\":false,\"error\":\"unknown tool\"}");
             }
@@ -1130,28 +1193,28 @@ static char *chat_with_tools(const char *user_text)
 
 /* ------------------------------------------------------------- 录音与播放 */
 
-/* 线性重采样到 16 kHz（I2S 发送端固定 16k）。 */
+/* 线性重采样到 32 kHz（I2S 发送端固定 32k；音乐由 tg_l2_music 直接输出 32k）。 */
 static void play_resampled(const int16_t *pcm, int samples, int rate)
 {
     if (samples <= 0) {
         return;
     }
-    if (rate == REC_RATE) {
+    if (rate == PLAY_RATE) {
         tg_audio_play_pcm(pcm, samples);
         return;
     }
-    const int out_n = (int)((int64_t)samples * REC_RATE / rate);
-    int16_t *buf = (int16_t *)heap_caps_malloc(640 * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const int out_n = (int)((int64_t)samples * PLAY_RATE / rate);
+    int16_t *buf = (int16_t *)heap_caps_malloc(1280 * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (buf == NULL) {
         return;
     }
-    for (int i = 0; i < out_n; i += 320) {
+    for (int i = 0; i < out_n; i += 640) {
         int n = out_n - i;
-        if (n > 320) {
-            n = 320;
+        if (n > 640) {
+            n = 640;
         }
         for (int k = 0; k < n; k++) {
-            const int64_t src = (int64_t)(i + k) * rate / REC_RATE;
+            const int64_t src = (int64_t)(i + k) * rate / PLAY_RATE;
             if (src >= samples) {
                 buf[k] = 0;
             } else {
@@ -1377,7 +1440,9 @@ void tg_l2_ai_converse(void)
         return;
     }
     ESP_LOGI(TAG, "step3 record start");
+    tg_l2_music_asr_begin();
     const int samples = record_vad(rec, REC_MAX_SAMPLES);
+    tg_l2_music_asr_end();
     ESP_LOGI(TAG, "step4 record done");
     ESP_LOGI(TAG, "recorded %d samples (%d ms)", samples, samples * 1000 / REC_RATE);
     if (samples < REC_RATE / 4) {
@@ -1719,6 +1784,7 @@ static void listen_task(void *arg)
     tg_l2_ui_ai_countdown(LISTEN_MAX_SEC);
     const int64_t t0 = esp_timer_get_time();
     int got = 0;
+    tg_l2_music_asr_begin();
     while (got < want && !s_listen_stop) {
         int chunk = want - got;
         if (chunk > 160) chunk = 160;
@@ -1741,6 +1807,7 @@ static void listen_task(void *arg)
             tg_l2_ui_ai_touch();
         }
     }
+    tg_l2_music_asr_end();
     s_listening = false;
     tg_l2_ui_ai_countdown(-1);
     ESP_LOGI(TAG, "listen: %d ms, %d samples", (int)((esp_timer_get_time() - t0) / 1000), got);
@@ -1843,6 +1910,7 @@ void tg_l2_ai_ask_async(const char *text)
 
 void tg_l2_ai_start(void)
 {
+    tg_l2_music_init();
     /* PC 传话链路：后台发现电脑桥接并处理 pc_delegate 任务（参照眼镜 pc_link） */
     if (xTaskCreate(pc_link_task, "pc_link", 16384, NULL, 4, NULL) != pdPASS) {
         ESP_LOGW(TAG, "pc link task create failed");

@@ -32,6 +32,7 @@
 #include "esp_netif.h"
 #include "esp_http_server.h"
 #include "tg_l2_ai.h"
+#include "tg_l2_music.h"
 #include "esp_heap_caps.h"
 void tg_ai_wake_request(void);
 #include "esp_timer.h"
@@ -48,6 +49,7 @@ void tg_ai_wake_request(void);
 #include "lwip/inet.h"
 
 #include "tg_lan.h"
+#include "cJSON.h"
 
 static const char *TAG = "tg_lan";
 
@@ -55,7 +57,7 @@ static const char *TAG = "tg_lan";
 #define TG_LAN_BIND_PORT     1225
 #define TG_LAN_NAME          "台灯L2"
 #define TG_LAN_KIND          "lamp"
-#define TG_LAN_FW            "L2-0.3.0"
+#define TG_LAN_FW            "L2-0.4.0"
 
 /* 配对/发现/绑定响应里主动上报的"设备自述"：设备类型 + 控制项（按钮名 + 实际指令）。
  * TG Home 收到后会在设备面板里自动创建同名设备，按钮完全按这里面来；
@@ -666,6 +668,36 @@ static esp_err_t http_rec(httpd_req_t *req)
     return httpd_resp_sendstr(req, "recording");
 }
 
+static esp_err_t http_music(httpd_req_t *req)
+{
+    char title[96] = "";
+    char artist[48] = "";
+    int st = TG_MUSIC_STOPPED;
+    tg_l2_music_status(title, sizeof(title), artist, sizeof(artist), &st);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", true);
+    cJSON_AddNumberToObject(o, "state", st);
+    cJSON_AddStringToObject(o, "title", title);
+    cJSON_AddStringToObject(o, "artist", artist);
+    char *out = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, out ? out : "{}");
+    if (out != NULL) {
+        cJSON_free(out);
+    }
+    return err;
+}
+
+static void music_cmd_task(void *arg)
+{
+    char *q = (char *)arg;
+    ESP_LOGI(TAG, "musicplay task: '%s'", q ? q : "");
+    tg_l2_music_play(q);
+    free(q);
+    vTaskDelete(NULL);
+}
+
 static esp_err_t http_cmd(httpd_req_t *req)
 {
     char query[384];
@@ -691,6 +723,22 @@ static esp_err_t http_cmd(httpd_req_t *req)
         tg_ai_wake_request();
     } else if (strncmp(cmd, "aiask ", 6) == 0) {
         tg_l2_ai_ask_async(cmd + 6);
+    } else if (strncmp(cmd, "musicplay ", 10) == 0) {
+        char *q = strdup(cmd + 10);
+        if (q != NULL) {
+            if (xTaskCreate(music_cmd_task, "music_cmd", 4096, q, 4, NULL) != pdPASS) {
+                ESP_LOGE(TAG, "music cmd task create failed");
+                free(q);
+            }
+        }
+    } else if (strcmp(cmd, "musicpause") == 0) {
+        tg_l2_music_control("pause");
+    } else if (strcmp(cmd, "musicresume") == 0) {
+        tg_l2_music_control("resume");
+    } else if (strcmp(cmd, "musictoggle") == 0) {
+        tg_l2_music_toggle();
+    } else if (strcmp(cmd, "musicstop") == 0) {
+        tg_l2_music_control("stop");
     } else if (strcmp(cmd, "on") == 0) {
         s_power = 1;
     } else if (strcmp(cmd, "off") == 0) {
@@ -732,15 +780,17 @@ static void start_http(void)
     const httpd_uri_t u_state = { .uri = "/state", .method = HTTP_GET, .handler = http_state };
     const httpd_uri_t u_rec = { .uri = "/rec", .method = HTTP_GET, .handler = http_rec };
     const httpd_uri_t u_wav = { .uri = "/wav", .method = HTTP_GET, .handler = http_wav };
+    const httpd_uri_t u_music = { .uri = "/music", .method = HTTP_GET, .handler = http_music };
     const httpd_uri_t u_cmd = { .uri = "/cmd", .method = HTTP_GET, .handler = http_cmd };
     const httpd_uri_t u_cmd_post = { .uri = "/cmd", .method = HTTP_POST, .handler = http_cmd };
     httpd_register_uri_handler(server, &u_id);
     httpd_register_uri_handler(server, &u_state);
     httpd_register_uri_handler(server, &u_rec);
     httpd_register_uri_handler(server, &u_wav);
+    httpd_register_uri_handler(server, &u_music);
     httpd_register_uri_handler(server, &u_cmd);
     httpd_register_uri_handler(server, &u_cmd_post);
-    ESP_LOGI(TAG, "http control on :80 (/id /state /cmd)");
+    ESP_LOGI(TAG, "http control on :80 (/id /state /cmd /music /rec /wav)");
 }
 
 /* ------------------------------------------------------------------- start */

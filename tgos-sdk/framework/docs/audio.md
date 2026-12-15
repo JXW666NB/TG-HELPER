@@ -50,3 +50,17 @@ tg_audio.out_drain(h); tg_audio.out_close(h)
 ```
 
 实测：12 帧 928–997 ms（≈12.2 fps），连续播放 30 秒无复位，音画同步。
+
+## 台灯 L2：在线音乐 + TTS 混音（`tg_l2_audio.c` / `tg_l2_music.c`，L2-0.4.0）
+
+台灯没有用上面的 `tg_audio_out`（那是眼镜/P4 的 codec 架构），它只有一路 I2S TX（MAX98357A）：
+`tg_l2_audio.c` 里有一个 `audio_mix` 任务，独占 I2S TX，把两路 32 kHz 单声道 PCM 相加：
+
+- **voice**：TTS / boot tone / 提示音，入口仍是 `tg_audio_play_pcm()`（写 voice 环并阻塞到播完，兼容旧调用）；
+- **music**：`tg_l2_music.c` 搜索 NetEase→CDN MP3→minimp3 解码→重采样 32k→`tg_audio_music_write()` 写 music 环；
+- 有 voice 时音乐自动 duck（0.55→0.22，结束后保持 250 ms 回差），两路相加限幅；
+- ASR 期间 `tg_l2_music_asr_begin/end()` 让 music 环暂停消费（不丢进度）；用户暂停同理；
+- 音乐在独立任务里播放（后台播放）；主页显示音乐条，编码器按钮**快速双击**暂停/继续（L2 无触摸屏）。
+
+参考实现：`ports/esp32/usermod/tg_board/tg_l2_music.c`、`tg_l2_audio.c`（L2 构建）、`minimp3.h`（CC0）。
+注意：nano printf 不支持 `%lld`（会崩溃），日志/格式化统一用 `%lu/%ld`。

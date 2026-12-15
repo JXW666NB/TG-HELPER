@@ -16,6 +16,7 @@
 
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_timer.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
@@ -35,6 +36,135 @@ static i2s_chan_handle_t s_tx;
 static i2s_chan_handle_t s_rx;
 static int32_t s_mic_buf[1024];   /* 立体声帧：L,R 交错 */
 static SemaphoreHandle_t s_mic_lock;
+
+/* ---------------------------------------------------------------- mixer
+ * One I2S TX, two PCM sources at 16 kHz mono:
+ *   voice  : TTS / boot tone / wake chime (tg_audio_play_pcm, blocking until played)
+ *   music  : streamed online music (tg_audio_music_write, background)
+ * While voice is active the mixer lowers the music (duck) and sums it under TTS;
+ * when paused/ASR, music samples stay in the ring and resume from the same position.
+ */
+#define MIX_RATE        32000
+#define MIX_BLOCK       640
+#define MIX_VOICE_RING  16384
+#define MIX_MUSIC_RING  16384
+#define MIX_MUSIC_GAIN  0.55f
+#define MIX_DUCK_GAIN   0.22f
+
+static int16_t *s_voice_ring;
+static int16_t *s_music_ring;
+static volatile uint32_t s_voice_w;
+static volatile uint32_t s_voice_r;
+static volatile uint32_t s_music_w;
+static volatile uint32_t s_music_r;
+static volatile bool s_mix_ok;
+static volatile bool s_music_paused;
+static volatile bool s_music_asr;
+static volatile bool s_music_stopped = true;
+static volatile uint32_t s_duck_hold_ms;
+
+static void mixer_task(void *arg)
+{
+    (void)arg;
+    int16_t out[MIX_BLOCK];
+    float gain = 0.0f;
+    while (true) {
+        const uint32_t v_avail = s_voice_w - s_voice_r;
+        const uint32_t m_avail = s_music_w - s_music_r;
+        const bool m_hold = s_music_paused || s_music_asr || s_music_stopped;
+        uint32_t vn = v_avail;
+        if (vn > MIX_BLOCK) {
+            vn = MIX_BLOCK;
+        }
+        uint32_t mn = m_hold ? 0 : m_avail;
+        if (mn > MIX_BLOCK) {
+            mn = MIX_BLOCK;
+        }
+        const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        const bool voice_active = (v_avail > 0);
+        if (voice_active) {
+            s_duck_hold_ms = now_ms + 250;
+        }
+        const bool ducking = voice_active || ((int32_t)(s_duck_hold_ms - now_ms) > 0);
+        const float target = m_hold ? 0.0f : (ducking ? MIX_DUCK_GAIN : MIX_MUSIC_GAIN);
+        gain += (target - gain) * 0.22f;
+        for (int i = 0; i < MIX_BLOCK; i++) {
+            int32_t v = (i < (int)vn) ? s_voice_ring[(s_voice_r + (uint32_t)i) & (MIX_VOICE_RING - 1)] : 0;
+            int32_t m = (i < (int)mn) ? s_music_ring[(s_music_r + (uint32_t)i) & (MIX_MUSIC_RING - 1)] : 0;
+            int32_t s = v + (int32_t)((float)m * gain);
+            if (s > 32767) {
+                s = 32767;
+            } else if (s < -32768) {
+                s = -32768;
+            }
+            out[i] = (int16_t)s;
+        }
+        s_voice_r += vn;
+        s_music_r += mn;
+        if (s_tx != NULL) {
+            size_t written = 0;
+            esp_err_t err = i2s_channel_write(s_tx, out, sizeof(out), &written, pdMS_TO_TICKS(500));
+            if (err != ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+}
+
+int tg_audio_music_write(const int16_t *pcm, int samples)
+{
+    if (!s_mix_ok || pcm == NULL || samples <= 0) {
+        return -1;
+    }
+    if (s_music_stopped || s_music_paused || s_music_asr) {
+        return 0;
+    }
+    int done = 0;
+    while (done < samples) {
+        const uint32_t w = s_music_w;
+        const uint32_t r = s_music_r;
+        const int space = MIX_MUSIC_RING - (int)(w - r);
+        if (space <= 0) {
+            break;
+        }
+        int n = samples - done;
+        if (n > space) {
+            n = space;
+        }
+        if (n > 512) {
+            n = 512;
+        }
+        for (int i = 0; i < n; i++) {
+            s_music_ring[(w + (uint32_t)i) & (MIX_MUSIC_RING - 1)] = pcm[done + i];
+        }
+        s_music_w = w + (uint32_t)n;
+        done += n;
+    }
+    return done;
+}
+
+void tg_audio_music_reset(void)
+{
+    s_music_r = s_music_w;
+}
+
+void tg_audio_music_set_stopped(int stopped)
+{
+    if (stopped) {
+        s_music_stopped = true;
+        s_music_r = s_music_w;
+    } else {
+        s_music_stopped = false;
+    }
+}
+
+void tg_audio_music_set_paused(int user_paused, int asr_paused)
+{
+    s_music_paused = user_paused ? true : false;
+    s_music_asr = asr_paused ? true : false;
+}
 
 static void amp_power_on(void)
 {
@@ -98,7 +228,7 @@ static void amp_init(void)
         return;
     }
     i2s_std_config_t std = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(32000),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
@@ -127,15 +257,52 @@ void tg_audio_play_pcm(const int16_t *pcm, int samples)
     if (s_tx == NULL || pcm == NULL || samples <= 0) {
         return;
     }
-    size_t written = 0;
-    i2s_channel_write(s_tx, pcm, (size_t)samples * sizeof(int16_t), &written, pdMS_TO_TICKS(500));
+    if (!s_mix_ok || s_voice_ring == NULL) {
+        /* fallback (mixer unavailable): old direct I2S path */
+        size_t written = 0;
+        i2s_channel_write(s_tx, pcm, (size_t)samples * sizeof(int16_t), &written, pdMS_TO_TICKS(500));
+        return;
+    }
+    /* Queue into the voice ring and block until the mixer has played it; this keeps
+     * TTS/boot-tone sequencing blocking while letting music mix under the voice. */
+    int done = 0;
+    while (done < samples) {
+        const uint32_t w = s_voice_w;
+        const uint32_t r = s_voice_r;
+        const int space = MIX_VOICE_RING - (int)(w - r);
+        if (space <= 0) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        int n = samples - done;
+        if (n > space) {
+            n = space;
+        }
+        if (n > 1024) {
+            n = 1024;
+        }
+        for (int i = 0; i < n; i++) {
+            s_voice_ring[(w + (uint32_t)i) & (MIX_VOICE_RING - 1)] = pcm[done + i];
+        }
+        s_voice_w = w + (uint32_t)n;
+        done += n;
+    }
+    const uint32_t target = s_voice_w;
+    const int64_t t0 = esp_timer_get_time();
+    while ((int32_t)(s_voice_r - target) < 0) {
+        if (esp_timer_get_time() - t0 > 10000000LL) {
+            ESP_LOGW(TAG, "voice wait timeout");
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
 }
 
 /* 开机音效：柔和的 C 大调上行琶音（C5→E5→G5→C6），带泛音和两次短回声，
  * 比原来 660Hz 单音"哔"一声好听，也不吵。总长约 1.05 秒。 */
 static void boot_tone(void)
 {
-    const int rate = 16000;
+    const int rate = 32000;
     const int total_ms = 1080;
     const int n = rate * total_ms / 1000;
     int16_t *buf = (int16_t *)heap_caps_malloc((size_t)n * sizeof(int16_t),
@@ -171,10 +338,10 @@ static void boot_tone(void)
     for (int i = n - 1; i >= d2; i--) {
         buf[i] = (int16_t)(buf[i] + 0.18f * buf[i - d1] + 0.08f * buf[i - d2]);
     }
-    for (int done = 0; done < n; done += 320) {
+    for (int done = 0; done < n; done += 640) {
         int len = n - done;
-        if (len > 320) {
-            len = 320;
+        if (len > 640) {
+            len = 640;
         }
         tg_audio_play_pcm(buf + done, len);
     }
@@ -416,6 +583,24 @@ void tg_audio_boot_init(void)
     ESP_LOGI(TAG, "audio: enter");
     amp_init();
     ESP_LOGI(TAG, "audio: step1 amp done");
+    if (s_tx != NULL) {
+        s_voice_ring = (int16_t *)heap_caps_malloc(MIX_VOICE_RING * sizeof(int16_t),
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_music_ring = (int16_t *)heap_caps_malloc(MIX_MUSIC_RING * sizeof(int16_t),
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_voice_ring != NULL && s_music_ring != NULL) {
+            s_mix_ok = true;
+            s_voice_w = s_voice_r = 0;
+            s_music_w = s_music_r = 0;
+            if (xTaskCreate(mixer_task, "audio_mix", 4096, NULL, 6, NULL) != pdPASS) {
+                ESP_LOGW(TAG, "mixer task create failed, falling back to direct I2S");
+                s_mix_ok = false;
+            }
+        } else {
+            ESP_LOGW(TAG, "mixer rings alloc failed, falling back to direct I2S");
+        }
+    }
+    ESP_LOGI(TAG, "audio: mixer=%s", s_mix_ok ? "on (TTS duck + ASR pause + music)" : "off");
     mic_init();
     ESP_LOGI(TAG, "audio: step2 mic done");
     onboard_led_off();

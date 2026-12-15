@@ -19,9 +19,10 @@ target_sources(usermod_tg_board_l2 INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/tg_board_l2_boot.c
     ${CMAKE_CURRENT_LIST_DIR}/tg_l2_ui.c
     ${CMAKE_CURRENT_LIST_DIR}/tg_l2_lamp.c
-    ${CMAKE_CURRENT_LIST_DIR}/tg_l2_audio.c
-    ${CMAKE_CURRENT_LIST_DIR}/tg_l2_ai.c
-)
+      ${CMAKE_CURRENT_LIST_DIR}/tg_l2_audio.c
+      ${CMAKE_CURRENT_LIST_DIR}/tg_l2_ai.c
+      ${CMAKE_CURRENT_LIST_DIR}/tg_l2_music.c
+  )
 target_include_directories(usermod_tg_board_l2 INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}
     ${CMAKE_CURRENT_LIST_DIR}/..

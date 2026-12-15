@@ -29,6 +29,7 @@
 #include "tg_board.h"
 #include "tg_lan/tg_lan.h"
 #include "tg_l2_ui.h"
+#include "tg_l2_music.h"
 
 static const char *TAG = "tg_l2_ui";
 
@@ -270,6 +271,51 @@ static void draw_home(int64_t t_ms)
     const int cw = tg_disp_text_width(hm, 4);
     tg_disp_text((TG_W - cw) / 2, TG_H / 2 - 26, hm, time_valid ? 0xFFFF : 0x8410, -1, 4);
 
+    /* Music strip: shown while a song is playing / paused / being searched. */
+    char mtitle[96] = "";
+    char martist[48] = "";
+    int mstate = 0;
+    tg_l2_music_status(mtitle, sizeof(mtitle), martist, sizeof(martist), &mstate);
+    if (mstate == TG_MUSIC_PLAYING || mstate == TG_MUSIC_PAUSED || mstate == TG_MUSIC_SEARCHING) {
+        const char *st = (mstate == TG_MUSIC_PLAYING) ? "播放中" :
+                         (mstate == TG_MUSIC_PAUSED) ? "已暂停" : "搜索中";
+        tg_disp_fill(0, 102, TG_W, 19, 0x0000);
+        const int sw = tg_disp_text_width(st, 1);
+        const int sx = TG_W - sw - 4;
+        tg_disp_text(sx, 105, st, (mstate == TG_MUSIC_PAUSED) ? 0xFD20 : 0x07FF, -1, 1);
+        char line[160];
+        if (martist[0]) {
+            snprintf(line, sizeof(line), "音乐 %s - %s", mtitle, martist);
+        } else {
+            snprintf(line, sizeof(line), "音乐 %s", mtitle);
+        }
+        /* truncate to the space left of the state label (UTF-8 aware) */
+        const int maxw = sx - 8;
+        char fit[160];
+        size_t out = 0;
+        const unsigned char *p = (const unsigned char *)line;
+        while (*p && out + 1 < sizeof(fit) - 3) {
+            size_t clen = 1;
+            if ((*p & 0xE0) == 0xC0) clen = 2;
+            else if ((*p & 0xF0) == 0xE0) clen = 3;
+            else if ((*p & 0xF8) == 0xF0) clen = 4;
+            memcpy(fit + out, p, clen);
+            fit[out + clen] = 0;
+            if (tg_disp_text_width(fit, 1) > maxw) {
+                fit[out] = 0;
+                break;
+            }
+            out += clen;
+            p += clen;
+        }
+        if (*p && out + 2 < sizeof(fit)) {
+            fit[out++] = '.';
+            fit[out++] = '.';
+            fit[out] = 0;
+        }
+        tg_disp_text(4, 105, fit, 0xFFFF, -1, 1);
+    }
+
     /* Gesture bar, like the glasses home screen. */
     tg_disp_fill((TG_W - 44) / 2, TG_H - 5, 44, 2, 0xFFFF);
     tg_disp_dirty(0, 0, TG_W, TG_H);
@@ -311,8 +357,8 @@ static void ui_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(40));
             continue;
         }
-        /* Home only needs a frame when something visible changes: once a second is plenty. */
-        if (t - last_frame >= 1000) {
+        /* Home redraws twice a second (clock + music state/countdown-free strip). */
+        if (t - last_frame >= 500) {
             last_frame = t;
             draw_home(t);
             tg_disp_flush();

@@ -22,6 +22,7 @@
 
 #include "tg_board.h"
 #include "tg_l2_lamp.h"
+#include "tg_l2_music.h"
 
 static const char *TAG = "tg_lamp";
 
@@ -271,6 +272,9 @@ static void encoder_task(void *arg)
     int sw_prev = 1;
     int64_t press_us = 0;
     bool long_fired = false;
+    bool pending = false;       /* home single click waiting to see if a double click follows */
+    int64_t pending_us = 0;
+    bool second_press = false;  /* this press started while a pending single click was waiting */
     while (true) {
         const int a = gpio_get_level((gpio_num_t)TG_ENC_A);
         const int b = gpio_get_level((gpio_num_t)TG_ENC_B);
@@ -294,16 +298,19 @@ static void encoder_task(void *arg)
         if (sw_prev == 1 && sw == 0) {           /* 按下 */
             press_us = now_us;
             long_fired = false;
+            if (pending && !ai_page_on()) {
+                second_press = true;
+            }
         }
 
-        /* 长按 500ms 立即开始录音（不等松开）；只在助手页内有效 */
-        if (sw == 0 && !long_fired && press_us != 0 && (now_us - press_us) >= 500000) {
+        /* 长按 500ms 立即开始录音（不等松开）；只在助手页内有效。
+         * 主页长按不设 long_fired，否则松开时会走进 push-to-talk 分支，主页长按开关灯
+         * （held >= 600ms）永远执行不到。 */
+        if (sw == 0 && ai_page_on() && !long_fired && press_us != 0 && (now_us - press_us) >= 500000) {
             long_fired = true;
-            if (ai_page_on()) {
-                if (tg_l2_ai_listen_start != NULL) {
-                    tg_l2_ai_listen_start();
-                    ESP_LOGI(TAG, "button: push-to-talk start");
-                }
+            if (tg_l2_ai_listen_start != NULL) {
+                tg_l2_ai_listen_start();
+                ESP_LOGI(TAG, "button: push-to-talk start");
             }
         }
 
@@ -342,22 +349,44 @@ static void encoder_task(void *arg)
         if (sw_prev == 0 && sw == 1) {           /* 松开 */
             const int64_t held = now_us - press_us;
             if (long_fired) {
+                pending = false;
+                second_press = false;
                 if (tg_l2_ai_listen_stop != NULL) {
                     tg_l2_ai_listen_stop();
                 }
-                ESP_LOGI(TAG, "button: push-to-talk stop (%lld ms)", (long long)(held / 1000));
+                ESP_LOGI(TAG, "button: push-to-talk stop (%ld ms)", (long)(held / 1000));
             } else if (held < 600000) {          /* 短按 */
                 if (ai_page_on()) {
                     ai_close_page();
+                    pending = false;
+                    second_press = false;
                     ESP_LOGI(TAG, "button: assistant closed");
+                } else if (second_press) {
+                    /* 主页快速双击：暂停 / 继续音乐 */
+                    pending = false;
+                    second_press = false;
+                    const bool changed = tg_l2_music_toggle();
+                    ESP_LOGI(TAG, "button: double-click music toggle changed=%d", (int)changed);
                 } else {
-                    ai_open_page();
-                    ESP_LOGI(TAG, "button: assistant opened");
+                    pending = true;
+                    pending_us = now_us;
+                    ESP_LOGI(TAG, "button: single click pending (double-click = music pause/play)");
                 }
             } else if (!ai_page_on()) {          /* 主页长按 = 开关灯 */
+                pending = false;
+                second_press = false;
                 s_power = s_power ? 0 : 1;
                 strip_write();
                 ESP_LOGI(TAG, "button: power=%d", s_power);
+            }
+        }
+        /* A single short click on the home page opens the assistant after the double-click window. */
+        if (pending && sw_prev == 1 && sw == 1 && (now_us - pending_us) >= 350000) {
+            pending = false;
+            second_press = false;
+            if (!ai_page_on()) {
+                ai_open_page();
+                ESP_LOGI(TAG, "button: assistant opened (single click)");
             }
         }
         sw_prev = sw;
