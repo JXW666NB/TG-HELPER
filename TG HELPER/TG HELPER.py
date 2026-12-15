@@ -21,6 +21,34 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 服务必需的核心依赖（缺了 Web 界面起不来，必须先装）
 CORE_PACKAGES = ["flask", "requests", "pywebview"]
 
+# 单实例互斥句柄（Windows 命名互斥体；必须保持到进程结束，不能释放/被 GC）
+_SINGLE_INSTANCE_HANDLE = None
+
+
+def acquire_single_instance():
+    """Windows 下单实例保护：重复启动 TGH 时直接退出，避免两个后端同时抢端口/抢 QQ 机器人。
+    返回 True=本进程是唯一实例；False=已有实例在运行。非 Windows 或失败时放行（不阻塞启动）。"""
+    global _SINGLE_INSTANCE_HANDLE
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, "Local\\TGHELPER_SINGLE_INSTANCE_V1")
+        if not handle:
+            return True
+        ERROR_ALREADY_EXISTS = 183
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+            return False
+        _SINGLE_INSTANCE_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
 
 def get_python_executable():
     if getattr(sys, 'frozen', False):
@@ -99,6 +127,17 @@ def main():
     print("=" * 50)
     print("  TG HELPER 启动器 (Web)")
     print("=" * 50)
+
+    if not acquire_single_instance():
+        print("ℹ️ TG HELPER 已在运行，本次不重复启动（避免双实例抢 QQ 机器人/端口）。")
+        print("   TGH 界面：http://127.0.0.1:5002")
+        if os.environ.get("TGH_NO_BROWSER") != "1":
+            try:
+                import webbrowser
+                webbrowser.open("http://127.0.0.1:5002")
+            except Exception:
+                pass
+        return
 
     if not check_python_environment():
         print("❌ Python 环境不完整（pip 不可用）。请安装 Python 并勾选 'Add Python to PATH'。")
