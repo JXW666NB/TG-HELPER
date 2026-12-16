@@ -24,12 +24,19 @@ enum {
     TG_MUSIC_ERROR = 4,
 };
 
+/* End-of-track behaviour. Default after boot: single loop. */
+enum {
+    TG_MUSIC_MODE_SINGLE = 0,  /* 单曲循环: replay the same track */
+    TG_MUSIC_MODE_LIST = 1,    /* 列表循环: next playable candidate, wrap around */
+    TG_MUSIC_MODE_ORDER = 2,   /* 顺序播放: next playable candidate, stop at the end */
+};
+
 void tg_l2_music_init(void);
 
 /* Search + start playing; returns true when the stream is open (blocks a few seconds). */
 bool tg_l2_music_play(const char *query);
 
-/* action: pause / resume / toggle / stop / status. Returns current state. */
+/* action: pause / resume / toggle / stop / status / next / prev. Returns current state. */
 int tg_l2_music_control(const char *action);
 
 /* Home-screen double-click: pause <-> resume. Returns true when the state changed. */
@@ -40,6 +47,12 @@ int tg_l2_music_status(char *title, size_t title_cap, char *artist, size_t artis
 
 /* Copy the provider name of the current/last track: "netease", "kuwo", "kugou". */
 void tg_l2_music_source(char *source, size_t source_cap);
+
+/* Playback mode: "single" / "list" / "order" (Chinese aliases accepted too).
+ * Returns the new mode or -1 on an unknown string. */
+int tg_l2_music_mode_set(const char *mode);
+int tg_l2_music_mode_get(void);
+void tg_l2_music_mode_name(int mode, char *name, size_t name_cap);
 
 /* ASR pause hooks: music stops while the microphone is recording, resumes afterwards. */
 void tg_l2_music_asr_begin(void);

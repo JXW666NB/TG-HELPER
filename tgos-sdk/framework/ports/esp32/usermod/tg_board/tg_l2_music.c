@@ -101,6 +101,8 @@ static volatile int s_state = TG_MUSIC_STOPPED;
 static volatile bool s_paused;
 static volatile bool s_asr;
 static volatile bool s_stop;
+static volatile int s_mode = TG_MUSIC_MODE_SINGLE;   /* default: single loop (A) */
+static volatile int s_skip_req;                      /* +1 next, -1 prev */
 static char s_query[128];
 static char s_title[96];
 static char s_artist[48];
@@ -111,6 +113,16 @@ static SemaphoreHandle_t s_lock;
 static void set_state(int st)
 {
     s_state = st;
+}
+
+static const char *mode_name(int mode)
+{
+    switch (mode) {
+    case TG_MUSIC_MODE_SINGLE: return "single";
+    case TG_MUSIC_MODE_LIST: return "list";
+    case TG_MUSIC_MODE_ORDER: return "order";
+    default: return "unknown";
+    }
 }
 
 /* ------------------------------------------------------------------ utils */
@@ -1456,7 +1468,7 @@ static bool write_pcm(const int16_t *pcm, int n)
 {
     int pos = 0;
     while (pos < n) {
-        if (s_stop) {
+        if (s_stop || s_skip_req != 0) {
             return false;
         }
         if (s_paused || s_asr) {
@@ -1467,6 +1479,8 @@ static bool write_pcm(const int16_t *pcm, int n)
         if (w > 0) {
             pos += w;
         } else if (w < 0) {
+            /* mixer unavailable is fatal: end the session instead of spinning */
+            s_stop = true;
             return false;
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -1526,6 +1540,181 @@ static bool rs_feed(resampler_t *rs, const int16_t *pcm, int samples, int channe
         rs->pos -= (double)drop;
     }
     return rs_flush(rs);
+}
+
+/* ------------------------------------------------------------ track session */
+
+enum {
+    TRACK_END = 0,
+    TRACK_STOP,
+    TRACK_SKIP_NEXT,
+    TRACK_SKIP_PREV,
+};
+
+static void rs_reset(resampler_t *rs)
+{
+    rs->mono_len = 0;
+    rs->pos = 0.0;
+    rs->out_len = 0;
+}
+
+/* Decode one MP3 stream until EOF / stop / next / prev. */
+static int play_track(mp3dec_t *dec, uint8_t *in, int16_t *pcm, resampler_t *rs,
+                      http_resp_t *st, int *frames_out, int *bytes_out)
+{
+    int in_len = 0;
+    bool eof = false;
+    int frames = 0;
+    int64_t bytes = 0;
+    while (!s_stop && s_skip_req == 0) {
+        if (s_paused || s_asr) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (in_len < 4096 && !eof) {
+            int got = stream_read(st, in + in_len, 8192 - in_len);
+            if (got > 0) {
+                in_len += got;
+                bytes += got;
+            } else {
+                eof = true;
+            }
+        }
+        if (in_len == 0) {
+            break;
+        }
+        bool did = false;
+        while (in_len > 0 && !s_stop && s_skip_req == 0) {
+            if (s_paused || s_asr) {
+                break;
+            }
+            mp3dec_frame_info_t info;
+            memset(&info, 0, sizeof(info));
+            int samples = mp3dec_decode_frame(dec, in, in_len, pcm, &info);
+            int consume = info.frame_bytes;
+            if (consume <= 0) {
+                break;
+            }
+            if (consume > in_len) {
+                consume = in_len;
+            }
+            memmove(in, in + consume, (size_t)(in_len - consume));
+            in_len -= consume;
+            did = true;
+            if (samples > 0) {
+                frames++;
+                if (!rs_feed(rs, pcm, samples, info.channels, info.hz)) {
+                    break;
+                }
+            }
+            if (in_len < 2048) {
+                break;
+            }
+        }
+        if (s_stop || s_skip_req != 0) {
+            break;
+        }
+        if (s_paused || s_asr) {
+            continue;
+        }
+        if (eof) {
+            if (in_len == 0 || (!did && in_len < 4096)) {
+                break;
+            }
+        } else if (!did && in_len >= 4096) {
+            memmove(in, in + 2048, (size_t)(in_len - 2048));
+            in_len -= 2048;
+        }
+    }
+    if (!s_stop && s_skip_req == 0) {
+        rs_flush(rs);
+    }
+    *frames_out = frames;
+    *bytes_out = (int)bytes;
+    if (s_stop) {
+        return TRACK_STOP;
+    }
+    if (s_skip_req > 0) {
+        return TRACK_SKIP_NEXT;
+    }
+    if (s_skip_req < 0) {
+        return TRACK_SKIP_PREV;
+    }
+    return TRACK_END;
+}
+
+/* Try to resolve/open candidate idx; mark it bad on failure. */
+static bool open_candidate(song_t *songs, const int *order, int idx, bool *bad, http_resp_t *st)
+{
+    const song_t *c = &songs[order[idx]];
+    ESP_LOGI(TAG, "try [%s] %s - %s", source_name(c->source), c->name, c->artist);
+    if (resolve_open(c, st)) {
+        bad[idx] = false;
+        return true;
+    }
+    ESP_LOGI(TAG, "skip unplayable [%s] id=%s", source_name(c->source), c->id);
+    bad[idx] = true;
+    return false;
+}
+
+/* Pick next playable candidate.
+ * start<0: initial scan in ranked order (0..no-1).
+ * start>=0: move dir (+1/-1) steps; wrap cycles all candidates including start. */
+static int pick_candidate(song_t *songs, const int *order, int no, bool *bad,
+                          int start, int dir, bool wrap, int max_attempts, http_resp_t *st)
+{
+    int tried = 0;
+    for (int k = 1;; k++) {
+        int idx;
+        if (start < 0) {
+            idx = k - 1;
+            if (idx >= no) {
+                break;
+            }
+        } else if (wrap) {
+            if (k > no) {
+                break;
+            }
+            idx = start + dir * k;
+            idx %= no;
+            if (idx < 0) {
+                idx += no;
+            }
+        } else {
+            idx = start + dir * k;
+            if (idx < 0 || idx >= no) {
+                break;
+            }
+        }
+        if (bad[idx]) {
+            continue;
+        }
+        if (tried >= max_attempts) {
+            break;
+        }
+        tried++;
+        if (open_candidate(songs, order, idx, bad, st)) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+static void publish_track(song_t *songs, const int *order, int idx, http_resp_t *st)
+{
+    const song_t *c = &songs[order[idx]];
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, pdMS_TO_TICKS(100));
+    }
+    copy_utf8(s_title, sizeof(s_title), c->name);
+    copy_utf8(s_artist, sizeof(s_artist), c->artist);
+    copy_utf8(s_source, sizeof(s_source), source_name(c->source));
+    s_state = s_paused ? TG_MUSIC_PAUSED : TG_MUSIC_PLAYING;
+    if (s_lock != NULL) {
+        xSemaphoreGive(s_lock);
+    }
+    ESP_LOGI(TAG, "playing: [%s] %s - %s (mode=%s, len=%ld)", source_name(c->source), c->name,
+             c->artist, mode_name(s_mode), (long)st->content_len);
 }
 
 /* ---------------------------------------------------------------- worker */
@@ -1631,120 +1820,66 @@ static void music_task(void *arg)
                  score[order[i]], nh[order[i]], ah[order[i]], c->name, c->artist, c->duration);
     }
 
-    bool opened = false;
-    char title[96] = "";
-    char artist[48] = "";
-    char source[16] = "";
-    for (int k = 0; k < no && k < MUSIC_MAX_TRY && !s_stop;) {
-        if (s_paused || s_asr) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-        const song_t *c = &songs[order[k]];
-        ESP_LOGI(TAG, "try %d/%d: [%s] %s - %s (score %d)", k + 1,
-                 no < MUSIC_MAX_TRY ? no : MUSIC_MAX_TRY, source_name(c->source), c->name, c->artist,
-                 score[order[k]]);
-        if (resolve_open(c, st)) {
-            copy_utf8(title, sizeof(title), c->name);
-            copy_utf8(artist, sizeof(artist), c->artist);
-            copy_utf8(source, sizeof(source), source_name(c->source));
-            opened = true;
-            break;
-        }
-        ESP_LOGI(TAG, "skip unplayable [%s] id=%s", source_name(c->source), c->id);
-        k++;
-    }
-    if (!opened || s_stop) {
+    bool bad[MUSIC_MAX_RESULTS];
+    memset(bad, 0, sizeof(bad));
+    int cur = pick_candidate(songs, order, no, bad, -1, +1, false, MUSIC_MAX_TRY, st);
+    if (cur < 0 || s_stop) {
         ESP_LOGW(TAG, "music: no playable result for '%s'", query);
         set_state(s_stop ? TG_MUSIC_STOPPED : TG_MUSIC_ERROR);
         goto cleanup;
     }
-
-    if (s_lock != NULL) {
-        xSemaphoreTake(s_lock, pdMS_TO_TICKS(100));
-    }
-    copy_utf8(s_title, sizeof(s_title), title);
-    copy_utf8(s_artist, sizeof(s_artist), artist);
-    copy_utf8(s_source, sizeof(s_source), source);
-    s_state = TG_MUSIC_PLAYING;
-    if (s_lock != NULL) {
-        xSemaphoreGive(s_lock);
-    }
-    ESP_LOGI(TAG, "playing: [%s] %s - %s (len=%ld)", source, title, artist, (long)st->content_len);
-
-    int in_len = 0;
-    bool eof = false;
-    int frames = 0;
-    int64_t bytes = 0;
+    publish_track(songs, order, cur, st);
     while (!s_stop) {
-        if (s_paused || s_asr) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-        if (in_len < 4096 && !eof) {
-            int got = stream_read(st, in + in_len, 8192 - in_len);
-            if (got > 0) {
-                in_len += got;
-                bytes += got;
-            } else {
-                eof = true;
-            }
-        }
-        if (in_len == 0) {
+        rs_reset(&rs);
+        tg_audio_music_reset();
+        tg_audio_music_set_stopped(0);
+        tg_audio_music_set_paused(s_paused ? 1 : 0, s_asr ? 1 : 0);
+        int frames = 0;
+        int bytes = 0;
+        const int why = play_track(dec, in, pcm, &rs, st, &frames, &bytes);
+        ESP_LOGI(TAG, "music end: frames=%d bytes=%d why=%d stop=%d mode=%s", frames, bytes, why,
+                 (int)s_stop, mode_name(s_mode));
+        http_close(st);
+        if (s_stop || why == TRACK_STOP) {
             break;
         }
-        bool did = false;
-        while (in_len > 0 && !s_stop) {
-            if (s_paused || s_asr) {
-                break;
+        int skip = (why == TRACK_SKIP_NEXT) ? 1 : (why == TRACK_SKIP_PREV) ? -1 : 0;
+        s_skip_req = 0;
+        int next = -1;
+        if (skip != 0) {
+            next = pick_candidate(songs, order, no, bad, cur, skip, true, no, st);
+        } else if (s_mode == TG_MUSIC_MODE_SINGLE) {
+            if (open_candidate(songs, order, cur, bad, st)) {
+                next = cur;
+            } else {
+                next = pick_candidate(songs, order, no, bad, cur, +1, true, no, st);
             }
-            mp3dec_frame_info_t info;
-            memset(&info, 0, sizeof(info));
-            int samples = mp3dec_decode_frame(dec, in, in_len, pcm, &info);
-            int consume = info.frame_bytes;
-            if (consume <= 0) {
-                break;
-            }
-            if (consume > in_len) {
-                consume = in_len;
-            }
-            memmove(in, in + consume, (size_t)(in_len - consume));
-            in_len -= consume;
-            did = true;
-            if (samples > 0) {
-                frames++;
-                if (!rs_feed(&rs, pcm, samples, info.channels, info.hz)) {
-                    break;
-                }
-            }
-            if (in_len < 2048) {
-                break;
-            }
+        } else if (s_mode == TG_MUSIC_MODE_LIST) {
+            next = pick_candidate(songs, order, no, bad, cur, +1, true, no, st);
+        } else {
+            next = pick_candidate(songs, order, no, bad, cur, +1, false, no, st);
         }
         if (s_stop) {
+            http_close(st);
             break;
         }
-        if (s_paused || s_asr) {
-            continue;
-        }
-        if (eof) {
-            if (in_len == 0 || (!did && in_len < 4096)) {
-                break;
+        if (next < 0) {
+            if (why == TRACK_END && skip == 0 && s_mode == TG_MUSIC_MODE_ORDER) {
+                ESP_LOGI(TAG, "order end: no more tracks");
+                set_state(TG_MUSIC_STOPPED);
+            } else {
+                ESP_LOGW(TAG, "no playable next track");
+                set_state(TG_MUSIC_ERROR);
             }
-        } else if (!did && in_len >= 4096) {
-            memmove(in, in + 2048, (size_t)(in_len - 2048));
-            in_len -= 2048;
+            break;
         }
+        cur = next;
+        publish_track(songs, order, cur, st);
     }
-    if (!s_stop) {
-        rs_flush(&rs);
-    }
-    ESP_LOGI(TAG, "music end: frames=%d bytes=%d stop=%d", frames, (int)bytes, (int)s_stop);
-    http_close(st);
     if (s_stop) {
         tg_audio_music_set_stopped(1);
+        set_state(TG_MUSIC_STOPPED);
     }
-    set_state(TG_MUSIC_STOPPED);
 
 cleanup:
     if (st != NULL) {
@@ -1758,6 +1893,10 @@ cleanup:
     if (rs.mono != NULL) heap_caps_free(rs.mono);
     if (rs.out != NULL) heap_caps_free(rs.out);
     if (query != NULL) heap_caps_free(query);
+    ESP_LOGI(TAG, "music task exit (stack free=%u internal=%u largest=%u)",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     if (s_lock != NULL) {
         xSemaphoreTake(s_lock, pdMS_TO_TICKS(100));
     }
@@ -1792,6 +1931,7 @@ bool tg_l2_music_play(const char *query)
     tg_l2_music_init();
     if (s_task != NULL) {
         s_stop = true;
+        s_skip_req = 0;
         tg_audio_music_set_stopped(1);
         wait_task_gone(4000);
         if (s_task != NULL) {
@@ -1802,6 +1942,7 @@ bool tg_l2_music_play(const char *query)
     }
     copy_utf8(s_query, sizeof(s_query), query);
     s_stop = false;
+    s_skip_req = 0;
     s_paused = false;
     s_title[0] = 0;
     s_artist[0] = 0;
@@ -1853,8 +1994,16 @@ int tg_l2_music_control(const char *action)
         } else if (s_state == TG_MUSIC_PAUSED) {
             tg_l2_music_control("resume");
         }
+    } else if (strcmp(action, "next") == 0 || strcmp(action, "prev") == 0) {
+        if (s_state == TG_MUSIC_PLAYING || s_state == TG_MUSIC_PAUSED) {
+            s_paused = false;
+            s_skip_req = (action[0] == 'n') ? 1 : -1;
+            tg_audio_music_set_paused(0, s_asr ? 1 : 0);
+            set_state(TG_MUSIC_PLAYING);
+        }
     } else if (strcmp(action, "stop") == 0) {
         s_stop = true;
+        s_skip_req = 0;
         s_paused = false;
         tg_audio_music_set_stopped(1);
         wait_task_gone(4000);
@@ -1912,6 +2061,41 @@ void tg_l2_music_source(char *source, size_t source_cap)
     if (s_lock != NULL) {
         xSemaphoreGive(s_lock);
     }
+}
+
+int tg_l2_music_mode_set(const char *mode)
+{
+    if (mode == NULL) {
+        return -1;
+    }
+    int m = -1;
+    if (strcmp(mode, "single") == 0 || strcmp(mode, "one") == 0 ||
+        strcmp(mode, "单曲循环") == 0 || strcmp(mode, "单曲") == 0) {
+        m = TG_MUSIC_MODE_SINGLE;
+    } else if (strcmp(mode, "list") == 0 || strcmp(mode, "loop") == 0 ||
+               strcmp(mode, "列表循环") == 0 || strcmp(mode, "列表") == 0 ||
+               strcmp(mode, "全部循环") == 0) {
+        m = TG_MUSIC_MODE_LIST;
+    } else if (strcmp(mode, "order") == 0 || strcmp(mode, "sequence") == 0 ||
+               strcmp(mode, "顺序播放") == 0 || strcmp(mode, "顺序") == 0 ||
+               strcmp(mode, "列表播放") == 0) {
+        m = TG_MUSIC_MODE_ORDER;
+    }
+    if (m >= 0) {
+        s_mode = m;
+        ESP_LOGI(TAG, "mode -> %s", mode_name(m));
+    }
+    return m;
+}
+
+int tg_l2_music_mode_get(void)
+{
+    return s_mode;
+}
+
+void tg_l2_music_mode_name(int mode, char *name, size_t name_cap)
+{
+    copy_utf8(name, name_cap, mode_name(mode));
 }
 
 void tg_l2_music_asr_begin(void)

@@ -77,3 +77,11 @@ tg_audio.out_drain(h); tg_audio.out_close(h)
 
 - 排名 `score_song()`：标题/歌手命中、源偏好；对 `伴奏/KTV/DJ/翻唱/网友改编/串烧/演唱会` 降权，过滤 <45s 片段；存在标题命中时丢弃“同歌手其他歌”。
 - 官方接口现状：网易云开放平台在线播放接入需版权/商务授权；QQ 音乐开发者平台 TME Connect 面向合作方、无个人公开 OpenAPI（公开 vkey 需登录）；汽水音乐无公开开放 API（非官方接口需 Cookie/签名，PC `/luna/*` 已变动）。因此当前只用公开接口；官方凭据到位后可沿用 `song_t.source + resolve_open()` 扩展。
+
+### 播放模式与会话队列（L2-0.6.0）
+
+- 一次 `music_play` 的搜索结果成为播放队列；`music_task` 常驻播放会话，直到手动停止/全不可播/顺序播放播完。
+- 模式：`single` 单曲循环（默认）、`list` 列表循环、`order` 顺序播放；`/music` 显示 `mode`；AI 用 `music_mode` 切换，`music_control(next/prev)` 切歌。
+- 列表 = 本次搜索的候选（含不同版本/翻唱）；不是推荐歌单。
+- TTS 合成任务栈：24 KB → 10 KB（实测仅用 ~3.4 KB；24 KB 时内部堆碎片会让任务创建失败导致 TTS 静音）；播放中多轮 AI 对话已验证 TTS 正常。
+- 提醒：`aiask` 连续快速调用会重叠（无 busy 队列）；语音交互等 TTS 说完再发即可。

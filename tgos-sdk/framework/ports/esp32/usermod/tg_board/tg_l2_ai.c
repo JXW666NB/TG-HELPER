@@ -567,7 +567,8 @@ static const char *TOOLS_JSON =
     "\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"de"
     "scription\":\"交给电脑执行的自然语言任务\"}},\"required\":[\"task\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"music_play\",\"description\":\"在线搜索并播放一首歌（在网易云/酷我/酷狗等平台聚合搜索，优先选原唱/可播放版本，后台播放；用户想听歌/播放某首歌时调用）\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"要搜索的歌名，可带歌手，如 晴天 周杰伦\"}},\"required\":[\"query\"]}}},"
-    "{\"type\":\"function\",\"function\":{\"name\":\"music_control\",\"description\":\"控制正在播放的音乐：pause 暂停、resume 继续、toggle 暂停/继续切换、stop 停止、status 查询状态\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"toggle\",\"stop\",\"status\"],\"description\":\"要执行的操作\"}},\"required\":[\"action\"]}}}]";
+    "{\"type\":\"function\",\"function\":{\"name\":\"music_control\",\"description\":\"控制正在播放的音乐：pause 暂停、resume 继续、toggle 暂停/继续切换、stop 停止、status 查询状态（含播放模式）、next 下一首、prev 上一首\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"toggle\",\"stop\",\"status\",\"next\",\"prev\"],\"description\":\"要执行的操作\"}},\"required\":[\"action\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"music_mode\",\"description\":\"设置播放模式：single 单曲循环（默认，当前歌播完重播）、list 列表循环（本次搜索的可播放曲目循环）、order 顺序播放（播完本次搜索结果后停止）\",\"parameters\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"single\",\"list\",\"order\"],\"description\":\"播放模式\"}},\"required\":[\"mode\"]}}}]";
 
 static char *exec_lamp_control(const char *args)
 {
@@ -629,15 +630,18 @@ static char *exec_music_play(const char *args)
         char title[96] = "";
         char artist[48] = "";
         char source[16] = "";
+        char mode[16] = "";
         int st = TG_MUSIC_STOPPED;
         tg_l2_music_status(title, sizeof(title), artist, sizeof(artist), &st);
         tg_l2_music_source(source, sizeof(source));
+        tg_l2_music_mode_name(tg_l2_music_mode_get(), mode, sizeof(mode));
         cJSON *res = cJSON_CreateObject();
         cJSON_AddBoolToObject(res, "ok", ok);
         cJSON_AddNumberToObject(res, "state", st);
         cJSON_AddStringToObject(res, "title", title);
         cJSON_AddStringToObject(res, "artist", artist);
         cJSON_AddStringToObject(res, "source", source);
+        cJSON_AddStringToObject(res, "mode", mode);
         if (!ok) {
             cJSON_AddStringToObject(res, "error", "no playable result (VIP/copyright songs may be unavailable)");
         }
@@ -659,8 +663,10 @@ static char *exec_music_control(const char *args)
     char title[96] = "";
     char artist[48] = "";
     char source[16] = "";
+    char mode[16] = "";
     tg_l2_music_status(title, sizeof(title), artist, sizeof(artist), &st);
     tg_l2_music_source(source, sizeof(source));
+    tg_l2_music_mode_name(tg_l2_music_mode_get(), mode, sizeof(mode));
     cJSON *res = cJSON_CreateObject();
     cJSON_AddBoolToObject(res, "ok", strcmp(action, "status") == 0 || st == TG_MUSIC_PLAYING ||
                                    st == TG_MUSIC_PAUSED || strcmp(action, "stop") == 0);
@@ -669,6 +675,29 @@ static char *exec_music_control(const char *args)
     cJSON_AddStringToObject(res, "title", title);
     cJSON_AddStringToObject(res, "artist", artist);
     cJSON_AddStringToObject(res, "source", source);
+    cJSON_AddStringToObject(res, "mode", mode);
+    char *out = cJSON_PrintUnformatted(res);
+    cJSON_Delete(res);
+    if (root != NULL) {
+        cJSON_Delete(root);
+    }
+    return out;
+}
+
+static char *exec_music_mode(const char *args)
+{
+    cJSON *root = cJSON_Parse(args ? args : "{}");
+    const cJSON *m = root ? cJSON_GetObjectItem(root, "mode") : NULL;
+    const char *req = (cJSON_IsString(m) && m->valuestring != NULL) ? m->valuestring : "";
+    int set = tg_l2_music_mode_set(req);
+    char mode[16] = "";
+    tg_l2_music_mode_name(tg_l2_music_mode_get(), mode, sizeof(mode));
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "ok", set >= 0);
+    cJSON_AddStringToObject(res, "mode", mode);
+    if (set < 0) {
+        cJSON_AddStringToObject(res, "error", "unknown mode (use single/list/order)");
+    }
     char *out = cJSON_PrintUnformatted(res);
     cJSON_Delete(res);
     if (root != NULL) {
@@ -1060,7 +1089,7 @@ static char *chat_with_tools(const char *user_text)
                             "6.统一采用最保守最稳定方案编写代码（特殊要求遵守用户请求）\n\n"
                             "输出要求：回答要短、口语化，像面对面说话，一次只讲一两句关键内容；要用换行把不同的意思分到不同行，让屏幕上更好读；禁止使用 Markdown（不要用 **、#、- 列表、表格、代码块等标记）；不要主动介绍自己的运行环境、设备功能或能力清单，用户问起再简单回答。\n"
                             "台灯工具：需要改变台灯状态（开关 / 亮度 / 角度 / 颜色）时必须先调用 lamp_control，不能只用文字答应；角度 0 度是抬到最高，180 度是降到最低，不确定当前角度时先调用 lamp_state 查询；要做连续动作（比如跳舞）就连续多次调用 lamp_control 改变角度；需要电脑做事时调用 pc_delegate。\n"
-                            "音乐工具：用户想听歌 / 播放某首歌（如“放一首晴天”“播放周杰伦的稻香”）时必须调用 music_play(query=歌名)，不能只用文字答应；暂停 / 继续 / 停止 / 切换音乐调用 music_control(action=pause/resume/stop/toggle)；音乐由台灯在网易云、酷我、酷狗等多个平台聚合搜索并后台播放，优先选原唱/可播放版本，说话时自动压低音量，录音时自动暂停。");
+                            "音乐工具：用户想听歌 / 播放某首歌（如“放一首晴天”“播放周杰伦的稻香”）时必须调用 music_play(query=歌名)，不能只用文字答应；暂停 / 继续 / 停止 / 切换音乐调用 music_control(action=pause/resume/stop/toggle)；下一首 / 上一首只调用 music_control(action=next/prev)，不要因此擅自改播放模式；播放模式默认单曲循环，只有用户明确说“单曲循环 / 列表循环 / 顺序播放”时才调用 music_mode(mode=single/list/order)；列表循环是在本次搜索的可播放曲目里循环，顺序播放播完本次结果后停止；音乐由台灯在网易云、酷我、酷狗等多个平台聚合搜索并后台播放，优先选原唱/可播放版本，说话时自动压低音量，录音时自动暂停。");
     if (hist_empty) {
         cJSON_AddItemToArray(messages, sys);
     } else {
@@ -1169,6 +1198,8 @@ static char *chat_with_tools(const char *user_text)
                 result = exec_music_play(astr);
             } else if (strcmp(nstr, "music_control") == 0) {
                 result = exec_music_control(astr);
+            } else if (strcmp(nstr, "music_mode") == 0) {
+                result = exec_music_mode(astr);
             } else {
                 result = strdup("{\"ok\":false,\"error\":\"unknown tool\"}");
             }
@@ -1609,6 +1640,11 @@ typedef struct {
 static spk_slot_t s_spk_slots[2];
 static SemaphoreHandle_t s_spk_free;
 static SemaphoreHandle_t s_spk_full;
+/* The synth task only needs ~3.5 KB of its stack in practice (measured high-water
+ * mark: 21,140 of 24,576 free). Keep 10 KB so it fits the fragmented internal heap
+ * while music is playing (largest block can drop below 24 KB). */
+#define SPK_SYNTH_STACK 10240
+static volatile bool s_spk_done;
 static char **s_spk_sent;
 static int s_spk_n;
 static volatile int s_spk_wr;
@@ -1635,6 +1671,8 @@ static void spk_synth_task(void *arg)
         slot->index = i;
         xSemaphoreGive(s_spk_full);
     }
+    s_spk_done = true;
+    ESP_LOGI(TAG, "spk synth exit (stack free=%u)", (unsigned)uxTaskGetStackHighWaterMark(NULL));
     vTaskDelete(NULL);
 }
 
@@ -1695,6 +1733,7 @@ static void speak_sentences(const char *text)
     s_spk_n = n;
     s_spk_wr = 0;
     s_spk_rd = 0;
+    s_spk_done = false;
     memset(s_spk_slots, 0, sizeof(s_spk_slots));
     s_spk_free = xSemaphoreCreateCounting(2, 2);
     s_spk_full = xSemaphoreCreateCounting(2, 0);
@@ -1704,8 +1743,11 @@ static void speak_sentences(const char *text)
         s_spk_sent = NULL;
         return;
     }
-    if (xTaskCreate(spk_synth_task, "spk_synth", 24576, NULL, 5, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "spk synth task create failed");
+    if (xTaskCreate(spk_synth_task, "spk_synth", SPK_SYNTH_STACK, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "spk synth task create failed (internal=%u largest=%u psram=%u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         for (int i = 0; i < n; i++) free(s_spk_sent[i]);
         heap_caps_free(s_spk_sent);
         s_spk_sent = NULL;
@@ -1731,6 +1773,13 @@ static void speak_sentences(const char *text)
             heap_caps_free(s_spk_slots[i].pcm);
             s_spk_slots[i].pcm = NULL;
         }
+    }
+    /* Wait for the synth task to exit before releasing its queue/semaphores. */
+    for (int w = 0; w < 300 && !s_spk_done; w++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!s_spk_done) {
+        ESP_LOGW(TAG, "spk synth task did not exit in time");
     }
     for (int i = 0; i < n; i++) {
         free(s_spk_sent[i]);
