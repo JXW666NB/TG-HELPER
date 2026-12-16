@@ -57,7 +57,7 @@ static const char *TAG = "tg_lan";
 #define TG_LAN_BIND_PORT     1225
 #define TG_LAN_NAME          "台灯L2"
 #define TG_LAN_KIND          "lamp"
-#define TG_LAN_FW            "L2-0.4.0"
+#define TG_LAN_FW            "L2-0.5.0"
 
 /* 配对/发现/绑定响应里主动上报的"设备自述"：设备类型 + 控制项（按钮名 + 实际指令）。
  * TG Home 收到后会在设备面板里自动创建同名设备，按钮完全按这里面来；
@@ -672,13 +672,16 @@ static esp_err_t http_music(httpd_req_t *req)
 {
     char title[96] = "";
     char artist[48] = "";
+    char source[16] = "";
     int st = TG_MUSIC_STOPPED;
     tg_l2_music_status(title, sizeof(title), artist, sizeof(artist), &st);
+    tg_l2_music_source(source, sizeof(source));
     cJSON *o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "ok", true);
     cJSON_AddNumberToObject(o, "state", st);
     cJSON_AddStringToObject(o, "title", title);
     cJSON_AddStringToObject(o, "artist", artist);
+    cJSON_AddStringToObject(o, "source", source);
     char *out = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
     httpd_resp_set_type(req, "application/json");

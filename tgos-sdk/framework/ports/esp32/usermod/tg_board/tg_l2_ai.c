@@ -566,7 +566,7 @@ static const char *TOOLS_JSON =
     "scription\":\"把任务交给电脑（TG Home 智能体）执行，例如打开程序、查资料、发文件\",\"parameters\":{"
     "\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"de"
     "scription\":\"交给电脑执行的自然语言任务\"}},\"required\":[\"task\"]}}},"
-    "{\"type\":\"function\",\"function\":{\"name\":\"music_play\",\"description\":\"在线搜索并播放一首歌（按歌名/歌手搜索，自动选择可播放的结果，后台播放；用户想听歌/播放某首歌时调用）\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"要搜索的歌名，可带歌手，如 晴天 周杰伦\"}},\"required\":[\"query\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"music_play\",\"description\":\"在线搜索并播放一首歌（在网易云/酷我/酷狗等平台聚合搜索，优先选原唱/可播放版本，后台播放；用户想听歌/播放某首歌时调用）\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"要搜索的歌名，可带歌手，如 晴天 周杰伦\"}},\"required\":[\"query\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"music_control\",\"description\":\"控制正在播放的音乐：pause 暂停、resume 继续、toggle 暂停/继续切换、stop 停止、status 查询状态\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"toggle\",\"stop\",\"status\"],\"description\":\"要执行的操作\"}},\"required\":[\"action\"]}}}]";
 
 static char *exec_lamp_control(const char *args)
@@ -628,13 +628,16 @@ static char *exec_music_play(const char *args)
         const bool ok = tg_l2_music_play(q->valuestring);
         char title[96] = "";
         char artist[48] = "";
+        char source[16] = "";
         int st = TG_MUSIC_STOPPED;
         tg_l2_music_status(title, sizeof(title), artist, sizeof(artist), &st);
+        tg_l2_music_source(source, sizeof(source));
         cJSON *res = cJSON_CreateObject();
         cJSON_AddBoolToObject(res, "ok", ok);
         cJSON_AddNumberToObject(res, "state", st);
         cJSON_AddStringToObject(res, "title", title);
         cJSON_AddStringToObject(res, "artist", artist);
+        cJSON_AddStringToObject(res, "source", source);
         if (!ok) {
             cJSON_AddStringToObject(res, "error", "no playable result (VIP/copyright songs may be unavailable)");
         }
@@ -655,7 +658,9 @@ static char *exec_music_control(const char *args)
     int st = tg_l2_music_control(action);
     char title[96] = "";
     char artist[48] = "";
+    char source[16] = "";
     tg_l2_music_status(title, sizeof(title), artist, sizeof(artist), &st);
+    tg_l2_music_source(source, sizeof(source));
     cJSON *res = cJSON_CreateObject();
     cJSON_AddBoolToObject(res, "ok", strcmp(action, "status") == 0 || st == TG_MUSIC_PLAYING ||
                                    st == TG_MUSIC_PAUSED || strcmp(action, "stop") == 0);
@@ -663,6 +668,7 @@ static char *exec_music_control(const char *args)
     cJSON_AddNumberToObject(res, "state", st);
     cJSON_AddStringToObject(res, "title", title);
     cJSON_AddStringToObject(res, "artist", artist);
+    cJSON_AddStringToObject(res, "source", source);
     char *out = cJSON_PrintUnformatted(res);
     cJSON_Delete(res);
     if (root != NULL) {
@@ -1054,7 +1060,7 @@ static char *chat_with_tools(const char *user_text)
                             "6.统一采用最保守最稳定方案编写代码（特殊要求遵守用户请求）\n\n"
                             "输出要求：回答要短、口语化，像面对面说话，一次只讲一两句关键内容；要用换行把不同的意思分到不同行，让屏幕上更好读；禁止使用 Markdown（不要用 **、#、- 列表、表格、代码块等标记）；不要主动介绍自己的运行环境、设备功能或能力清单，用户问起再简单回答。\n"
                             "台灯工具：需要改变台灯状态（开关 / 亮度 / 角度 / 颜色）时必须先调用 lamp_control，不能只用文字答应；角度 0 度是抬到最高，180 度是降到最低，不确定当前角度时先调用 lamp_state 查询；要做连续动作（比如跳舞）就连续多次调用 lamp_control 改变角度；需要电脑做事时调用 pc_delegate。\n"
-                            "音乐工具：用户想听歌 / 播放某首歌（如“放一首晴天”“播放周杰伦的稻香”）时必须调用 music_play(query=歌名)，不能只用文字答应；暂停 / 继续 / 停止 / 切换音乐调用 music_control(action=pause/resume/stop/toggle)；音乐由台灯在线搜索并后台播放，说话时自动压低音量，录音时自动暂停。");
+                            "音乐工具：用户想听歌 / 播放某首歌（如“放一首晴天”“播放周杰伦的稻香”）时必须调用 music_play(query=歌名)，不能只用文字答应；暂停 / 继续 / 停止 / 切换音乐调用 music_control(action=pause/resume/stop/toggle)；音乐由台灯在网易云、酷我、酷狗等多个平台聚合搜索并后台播放，优先选原唱/可播放版本，说话时自动压低音量，录音时自动暂停。");
     if (hist_empty) {
         cJSON_AddItemToArray(messages, sys);
     } else {

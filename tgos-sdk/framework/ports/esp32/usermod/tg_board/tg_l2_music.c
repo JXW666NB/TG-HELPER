@@ -1,14 +1,24 @@
 /*
  * tg_l2_music - online music player for the lamp (ESP32-S3, built-in TGAI).
  *
- * Pipeline:
- *   search: POST http://music.163.com/api/search/get/web  (plain HTTP)
- *   stream: GET  http://music.163.com/song/media/outer/url?id=<id>.mp3 -> 302 CDN -> MP3
- *   decode: minimp3 (CC0, single header) -> 16 kHz mono PCM
- *   output: tg_audio_music_write() -> mixer in tg_l2_audio.c (TTS ducks music; ASR pauses it)
+ * Multi-source aggregation: one voice request is searched across several providers,
+ * the candidates are merged and ranked locally, then the first actually playable
+ * stream is used (VIP / copyright results redirect to an HTML 404 page and are skipped).
  *
- * Only free/playable results are used: VIP tracks that redirect to an HTML 404 page are
- * skipped and the next search result is tried. No API key or TLS is needed.
+ * Providers currently enabled (all plain HTTP, no login, no TLS on the lamp):
+ *   netease : public web search API + outer/url redirect to CDN MP3
+ *   kuwo    : public search API (single-quoted JSON) + antiserver convert_url
+ *   kugou   : mobile search API + getSongInfo playInfo (free tracks only)
+ *
+ * Not enabled (verified 2026-12-16):
+ *   qq      : public vkey endpoint returns invalidq/retcode 405 without login; the
+ *             QQ Music developer platform / TME Connect is partner-only.
+ *   soda    : no public open API; web PC endpoints need login/signature and are unstable.
+ *   Official NetEase sublicense / QQ TME adapters can be added behind the same
+ *   song_t + resolve_open() abstraction once business credentials exist.
+ *
+ * Pipeline: gather() -> score/rank -> resolve_open() -> HTTP MP3 stream -> minimp3
+ * (CC0) -> linear resample to 32 kHz mono -> tg_audio_music_write() mixer.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,20 +52,35 @@
 
 static const char *TAG = "tg_music";
 
-#define MUSIC_HOST        "music.163.com"
-#define MUSIC_PORT        80
-#define MUSIC_UA          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-#define MUSIC_REFERER     "http://music.163.com/"
-#define MUSIC_SEARCH_PATH "/api/search/get/web"
-#define MUSIC_LIMIT       10
-#define MUSIC_MAX_TRY     5
-#define MUSIC_RATE        32000
-#define MUSIC_TASK_STACK  24576
+#define MUSIC_UA            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+#define REF_NETEASE         "http://music.163.com/"
+#define REF_KUWO            "http://www.kuwo.cn/"
+#define REF_KUGOU           "http://m.kugou.com/"
+#define KUWO_SEARCH_HOST    "search.kuwo.cn"
+#define KUWO_ANTI_HOST      "antiserver.kuwo.cn"
+#define KUGOU_SEARCH_HOST   "mobilecdn.kugou.com"
+#define KUGOU_PLAY_HOST     "m.kugou.com"
+
+#define MUSIC_LIMIT_NETEASE 8
+#define MUSIC_LIMIT_KUWO    8
+#define MUSIC_LIMIT_KUGOU   6
+#define MUSIC_MAX_RESULTS   32
+#define MUSIC_MAX_TRY       10
+#define MUSIC_RATE          32000
+#define MUSIC_TASK_STACK    24576
+
+enum {
+    SRC_NETEASE = 0,
+    SRC_KUWO = 1,
+    SRC_KUGOU = 2,
+};
 
 typedef struct {
-    unsigned long id;
+    int source;
+    char id[48];
     char name[96];
     char artist[48];
+    int duration;      /* seconds, 0 = unknown */
 } song_t;
 
 typedef struct {
@@ -79,10 +104,26 @@ static volatile bool s_stop;
 static char s_query[128];
 static char s_title[96];
 static char s_artist[48];
+static char s_source[16];
 static TaskHandle_t s_task;
 static SemaphoreHandle_t s_lock;
 
+static void set_state(int st)
+{
+    s_state = st;
+}
+
 /* ------------------------------------------------------------------ utils */
+
+static const char *source_name(int source)
+{
+    switch (source) {
+    case SRC_NETEASE: return "netease";
+    case SRC_KUWO: return "kuwo";
+    case SRC_KUGOU: return "kugou";
+    default: return "unknown";
+    }
+}
 
 static void copy_utf8(char *dst, size_t cap, const char *src)
 {
@@ -97,11 +138,29 @@ static void copy_utf8(char *dst, size_t cap, const char *src)
     if (n >= cap) {
         n = cap - 1;
         while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) {
-            n--;          /* do not cut in the middle of a UTF-8 sequence */
+            n--;
         }
     }
     memcpy(dst, src, n);
     dst[n] = 0;
+}
+
+static void trim_ws(char *s)
+{
+    if (s == NULL) {
+        return;
+    }
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (p != s) {
+        memmove(s, p, strlen(p) + 1);
+    }
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) {
+        s[--n] = 0;
+    }
 }
 
 static void url_encode(const char *src, char *dst, size_t cap)
@@ -132,15 +191,12 @@ static void url_encode(const char *src, char *dst, size_t cap)
 
 static bool is_audio_ctype(const char *ct)
 {
-    if (ct == NULL) {
-        return false;
-    }
-    return strncasecmp(ct, "audio/", 6) == 0;
+    return ct != NULL && strncasecmp(ct, "audio/", 6) == 0;
 }
 
 static bool contains_ci(const char *hay, const char *needle)
 {
-    if (hay == NULL || needle == NULL) {
+    if (hay == NULL || needle == NULL || needle[0] == 0) {
         return false;
     }
     const size_t n = strlen(needle);
@@ -152,9 +208,76 @@ static bool contains_ci(const char *hay, const char *needle)
     return false;
 }
 
-static void set_state(int st)
+static int hexval(char c)
 {
-    s_state = st;
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Decode HTML entities, \uXXXX and doubled backslashes from Kuwo/other JSON. */
+static void unescape_text(char *dst, size_t cap, const char *src)
+{
+    size_t w = 0;
+    if (dst == NULL || cap == 0) {
+        return;
+    }
+    dst[0] = 0;
+    if (src == NULL) {
+        return;
+    }
+    for (const char *p = src; *p && w + 1 < cap;) {
+        if (*p == '&') {
+            if (strncmp(p, "&nbsp;", 6) == 0) { dst[w++] = ' '; p += 6; continue; }
+            if (strncmp(p, "&amp;", 5) == 0) { dst[w++] = '&'; p += 5; continue; }
+            if (strncmp(p, "&lt;", 4) == 0) { dst[w++] = '<'; p += 4; continue; }
+            if (strncmp(p, "&gt;", 4) == 0) { dst[w++] = '>'; p += 4; continue; }
+            if (strncmp(p, "&quot;", 6) == 0) { dst[w++] = '"'; p += 6; continue; }
+            if (strncmp(p, "&#39;", 5) == 0) { dst[w++] = '\''; p += 5; continue; }
+            if (strncmp(p, "&apos;", 6) == 0) { dst[w++] = '\''; p += 6; continue; }
+            if (strncmp(p, "&#x27;", 6) == 0) { dst[w++] = '\''; p += 6; continue; }
+        }
+        if (p[0] == '\\') {
+            const char *q = p;
+            int bs = 0;
+            while (*q == '\\') {
+                q++;
+                bs++;
+            }
+            if (q[0] == 'u' && hexval(q[1]) >= 0 && hexval(q[2]) >= 0 &&
+                hexval(q[3]) >= 0 && hexval(q[4]) >= 0) {
+                unsigned cp = (unsigned)((hexval(q[1]) << 12) | (hexval(q[2]) << 8) |
+                                         (hexval(q[3]) << 4) | hexval(q[4]));
+                if (cp < 0x80) {
+                    dst[w++] = (char)cp;
+                } else if (cp < 0x800 && w + 2 < cap) {
+                    dst[w++] = (char)(0xC0 | (cp >> 6));
+                    dst[w++] = (char)(0x80 | (cp & 0x3F));
+                } else if (w + 3 < cap) {
+                    dst[w++] = (char)(0xE0 | (cp >> 12));
+                    dst[w++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    dst[w++] = (char)(0x80 | (cp & 0x3F));
+                }
+                p = q + 5;
+                continue;
+            }
+            if (bs >= 2) {
+                for (int i = 0; i < bs / 2 && w + 1 < cap; i++) {
+                    dst[w++] = '\\';
+                }
+                p = q;
+                continue;
+            }
+            if (q[0] != 0 && w + 1 < cap) {
+                dst[w++] = q[0];
+                p = q + 1;
+                continue;
+            }
+        }
+        dst[w++] = *p++;
+    }
+    dst[w] = 0;
 }
 
 /* --------------------------------------------------------------- HTTP I/O */
@@ -241,9 +364,7 @@ static int http_read_head(http_resp_t *r)
     int len = 0;
     int hdr_end = -1;
     while (len < (int)sizeof(buf)) {
-        /* Small chunks: body bytes read along with the header must fit in r->pre
-         * (a search JSON can be several KB; one 4 KB recv would silently drop the
-         * middle of the body). */
+        /* Small chunks: body bytes read along with the header must fit in r->pre. */
         int chunk = 512;
         if (chunk > (int)sizeof(buf) - len) {
             chunk = (int)sizeof(buf) - len;
@@ -294,10 +415,7 @@ static int http_read_head(http_resp_t *r)
     p = eol + 2;
     while (p < (char *)buf + hdr_end) {
         eol = strstr(p, "\r\n");
-        if (eol == NULL) {
-            break;
-        }
-        if (eol == p) {
+        if (eol == NULL || eol == p) {
             break;
         }
         *eol = 0;
@@ -326,28 +444,31 @@ static int http_read_head(http_resp_t *r)
 }
 
 static int http_open(const char *host, int port, const char *method, const char *path,
-                     const char *body, const char *ctype, int timeout_ms, http_resp_t *r)
+                     const char *body, const char *ctype, const char *referer,
+                     int timeout_ms, http_resp_t *r)
 {
     memset(r, 0, sizeof(*r));
     r->fd = -1;
     r->content_len = -1;
-    /* Static request buffer: only the single music task issues HTTP requests, and
-     * keeping 2.8 KB out of the task stack matters on this build (internal RAM). */
+    /* Static request buffer: only the single music task issues HTTP requests. */
     static char head[2816];
+    if (referer == NULL) {
+        referer = REF_NETEASE;
+    }
     int n;
     if (body != NULL) {
         n = snprintf(head, sizeof(head),
                      "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nReferer: %s\r\n"
                      "Accept: */*\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
                      "Connection: close\r\n\r\n%s",
-                     method, path, host, MUSIC_UA, MUSIC_REFERER,
+                     method, path, host, MUSIC_UA, referer,
                      ctype ? ctype : "application/x-www-form-urlencoded",
                      (int)strlen(body), body);
     } else {
         n = snprintf(head, sizeof(head),
                      "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nReferer: %s\r\n"
                      "Accept: */*\r\nConnection: close\r\n\r\n",
-                     method, path, host, MUSIC_UA, MUSIC_REFERER);
+                     method, path, host, MUSIC_UA, referer);
     }
     if (n <= 0 || n >= (int)sizeof(head)) {
         ESP_LOGW(TAG, "http: request too long (%d)", n);
@@ -374,10 +495,12 @@ static int http_open(const char *host, int port, const char *method, const char 
 
 static void http_close(http_resp_t *r)
 {
-    if (r->fd >= 0) {
+    if (r != NULL && r->fd >= 0) {
         close(r->fd);
     }
-    r->fd = -1;
+    if (r != NULL) {
+        r->fd = -1;
+    }
 }
 
 static int dechunk(const uint8_t *raw, int raw_len, char *out, int cap)
@@ -387,14 +510,36 @@ static int dechunk(const uint8_t *raw, int raw_len, char *out, int cap)
         int size = 0, digits = 0;
         while (pos < raw_len) {
             const uint8_t c = raw[pos++];
+            if (c == ';') {
+                /* chunk extension: skip to end of line */
+                while (pos < raw_len && raw[pos] != '\n') {
+                    pos++;
+                }
+                if (pos < raw_len) {
+                    pos++;
+                }
+                break;
+            }
             if (c == '\r' || c == '\n') {
+                /* consume the whole line ending (CRLF or LF) before chunk data */
+                while (pos < raw_len && (raw[pos] == '\r' || raw[pos] == '\n')) {
+                    pos++;
+                }
                 break;
             }
             int v;
             if (c >= '0' && c <= '9') v = c - '0';
             else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
             else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
-            else break;
+            else {
+                while (pos < raw_len && raw[pos] != '\n') {
+                    pos++;
+                }
+                if (pos < raw_len) {
+                    pos++;
+                }
+                break;
+            }
             size = size * 16 + v;
             digits++;
         }
@@ -413,15 +558,14 @@ static int dechunk(const uint8_t *raw, int raw_len, char *out, int cap)
             w += n;
         }
         pos += size;
-        if (pos + 1 < raw_len && raw[pos] == '\r' && raw[pos + 1] == '\n') {
-            pos += 2;
+        while (pos < raw_len && (raw[pos] == '\r' || raw[pos] == '\n')) {
+            pos++;
         }
     }
     out[w] = 0;
     return w;
 }
 
-/* Read a full (small) response body, e.g. the search JSON. */
 static int read_body_all(http_resp_t *r, char *out, int cap)
 {
     int n = 0;
@@ -434,7 +578,6 @@ static int read_body_all(http_resp_t *r, char *out, int cap)
         r->body_got = r->pre_len;
     }
     if (r->chunked) {
-        /* chunked search responses: read raw until close, then dechunk */
         uint8_t *raw = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (raw == NULL) {
             return -1;
@@ -474,7 +617,6 @@ static int read_body_all(http_resp_t *r, char *out, int cap)
     return n;
 }
 
-/* Read from the MP3 stream body (content-length based; CDN responses have it). */
 static int stream_read(http_resp_t *r, uint8_t *out, int cap)
 {
     int n = 0;
@@ -530,23 +672,23 @@ static int stream_read(http_resp_t *r, uint8_t *out, int cap)
     return n;
 }
 
-/* ------------------------------------------------------------ search API */
+/* ----------------------------------------------------------- NetEase search */
 
-static int search_songs(const char *query, song_t *songs, int max)
+static int search_netease(const char *query, song_t *songs, int max)
 {
     char enc[384];
     url_encode(query, enc, sizeof(enc));
     char form[512];
-    snprintf(form, sizeof(form), "s=%s&type=1&offset=0&total=true&limit=%d", enc, MUSIC_LIMIT);
+    snprintf(form, sizeof(form), "s=%s&type=1&offset=0&total=true&limit=%d", enc, MUSIC_LIMIT_NETEASE);
 
     http_resp_t *r = (http_resp_t *)heap_caps_calloc(1, sizeof(http_resp_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (r == NULL) {
         return 0;
     }
     r->fd = -1;
-    if (http_open(MUSIC_HOST, MUSIC_PORT, "POST", MUSIC_SEARCH_PATH, form,
-                  "application/x-www-form-urlencoded", 7000, r) != 0) {
-        ESP_LOGW(TAG, "search: open failed");
+    if (http_open("music.163.com", 80, "POST", "/api/search/get/web", form,
+                  "application/x-www-form-urlencoded", REF_NETEASE, 4500, r) != 0) {
+        ESP_LOGW(TAG, "search netease: open failed");
         heap_caps_free(r);
         return 0;
     }
@@ -561,14 +703,14 @@ static int search_songs(const char *query, song_t *songs, int max)
     http_close(r);
     heap_caps_free(r);
     if (n <= 0) {
-        ESP_LOGW(TAG, "search: empty body (status %d)", http_status);
+        ESP_LOGW(TAG, "search netease: empty body (status %d)", http_status);
         heap_caps_free(body);
         return 0;
     }
     cJSON *root = cJSON_Parse(body);
     heap_caps_free(body);
     if (root == NULL) {
-        ESP_LOGW(TAG, "search: json parse failed (%d bytes)", n);
+        ESP_LOGW(TAG, "search netease: json parse failed (%d bytes)", n);
         return 0;
     }
     int count = 0;
@@ -576,7 +718,7 @@ static int search_songs(const char *query, song_t *songs, int max)
     cJSON *arr = result ? cJSON_GetObjectItem(result, "songs") : NULL;
     if (arr != NULL && cJSON_IsArray(arr)) {
         int total = cJSON_GetArraySize(arr);
-        for (int i = 0; i < total && count < max; i++) {
+        for (int i = 0; i < total && count < max && count < MUSIC_LIMIT_NETEASE; i++) {
             cJSON *s = cJSON_GetArrayItem(arr, i);
             if (s == NULL) {
                 continue;
@@ -589,7 +731,8 @@ static int search_songs(const char *query, song_t *songs, int max)
             }
             song_t *dst = &songs[count];
             memset(dst, 0, sizeof(*dst));
-            dst->id = (unsigned long)cJSON_GetNumberValue(id);
+            dst->source = SRC_NETEASE;
+            snprintf(dst->id, sizeof(dst->id), "%lu", (unsigned long)cJSON_GetNumberValue(id));
             copy_utf8(dst->name, sizeof(dst->name), name->valuestring);
             cJSON *artists = cJSON_GetObjectItem(s, "artists");
             if (artists != NULL && cJSON_IsArray(artists)) {
@@ -602,16 +745,442 @@ static int search_songs(const char *query, song_t *songs, int max)
             if (dst->artist[0] == 0) {
                 copy_utf8(dst->artist, sizeof(dst->artist), "未知");
             }
-            ESP_LOGI(TAG, "search[%d]: id=%lu %s - %s", count, dst->id, dst->name, dst->artist);
+            cJSON *dur = cJSON_GetObjectItem(s, "duration");
+            if (cJSON_IsNumber(dur)) {
+                dst->duration = (int)(cJSON_GetNumberValue(dur) / 1000.0);
+            }
             count++;
         }
     }
     cJSON_Delete(root);
-    ESP_LOGI(TAG, "search '%s' -> %d songs", query, count);
+    ESP_LOGI(TAG, "search netease '%s' -> %d", query, count);
     return count;
 }
 
-/* ------------------------------------------------------- stream URL helper */
+/* -------------------------------------------------------------- Kuwo search
+ * The Kuwo search endpoint returns PHP-array-like text with single-quoted keys
+ * and values (e.g. {'MUSICRID':'MUSIC_123','SONGNAME':'...'}), not strict JSON.
+ * Parse the records directly to avoid a large cJSON DOM in internal RAM.
+ */
+
+static const char *find_bounded(const char *start, const char *end, const char *needle)
+{
+    const size_t nlen = strlen(needle);
+    if (nlen == 0 || start == NULL || end == NULL) {
+        return NULL;
+    }
+    for (const char *p = start; p + nlen <= end; p++) {
+        if (memcmp(p, needle, nlen) == 0) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static bool kuwo_field(const char *rec, const char *end, const char *key, char *out, size_t cap)
+{
+    char pat[48];
+    snprintf(pat, sizeof(pat), "'%s':'", key);
+    const char *p = find_bounded(rec, end, pat);
+    if (p == NULL) {
+        return false;
+    }
+    p += strlen(pat);
+    if (p >= end) {
+        return false;
+    }
+    char raw[192];
+    size_t w = 0;
+    while (p < end && *p) {
+        if (*p == '\\' && p + 1 < end) {
+            if (w + 2 < sizeof(raw)) {
+                raw[w++] = *p;
+                raw[w++] = p[1];
+            }
+            p += 2;
+            continue;
+        }
+        if (*p == '\'') {
+            break;
+        }
+        if (w + 1 < sizeof(raw)) {
+            raw[w++] = *p;
+        }
+        p++;
+    }
+    raw[w] = 0;
+    unescape_text(out, cap, raw);
+    trim_ws(out);
+    return out[0] != 0;
+}
+
+static bool kuwo_parse_record(const char *rec, const char *end, song_t *dst)
+{
+    char id[48] = "";
+    char name[128] = "";
+    char artist[64] = "";
+    char dur[16] = "";
+    char online[8] = "";
+    if (!kuwo_field(rec, end, "MUSICRID", id, sizeof(id))) {
+        return false;
+    }
+    if (!kuwo_field(rec, end, "SONGNAME", name, sizeof(name))) {
+        if (!kuwo_field(rec, end, "NAME", name, sizeof(name))) {
+            return false;
+        }
+    }
+    kuwo_field(rec, end, "ARTIST", artist, sizeof(artist));
+    kuwo_field(rec, end, "DURATION", dur, sizeof(dur));
+    kuwo_field(rec, end, "ONLINE", online, sizeof(online));
+    if (online[0] == '0') {
+        return false;
+    }
+    memset(dst, 0, sizeof(*dst));
+    dst->source = SRC_KUWO;
+    copy_utf8(dst->id, sizeof(dst->id), id);
+    copy_utf8(dst->name, sizeof(dst->name), name);
+    if (artist[0] == 0) {
+        copy_utf8(dst->artist, sizeof(dst->artist), "未知");
+    } else {
+        copy_utf8(dst->artist, sizeof(dst->artist), artist);
+    }
+    dst->duration = atoi(dur);
+    return dst->id[0] != 0 && dst->name[0] != 0;
+}
+
+static int search_kuwo(const char *query, song_t *songs, int max)
+{
+    char enc[384];
+    url_encode(query, enc, sizeof(enc));
+    char path[640];
+    snprintf(path, sizeof(path),
+             "/r.s?all=%s&ft=music&itemset=web_2013&client=kt&pn=0&rn=%d&rformat=json&encoding=utf8",
+             enc, MUSIC_LIMIT_KUWO);
+    http_resp_t *r = (http_resp_t *)heap_caps_calloc(1, sizeof(http_resp_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (r == NULL) {
+        return 0;
+    }
+    r->fd = -1;
+    if (http_open(KUWO_SEARCH_HOST, 80, "GET", path, NULL, NULL, REF_KUWO, 4500, r) != 0) {
+        ESP_LOGW(TAG, "search kuwo: open failed");
+        heap_caps_free(r);
+        return 0;
+    }
+    char *body = (char *)heap_caps_malloc(65536, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (body == NULL) {
+        http_close(r);
+        heap_caps_free(r);
+        return 0;
+    }
+    int n = read_body_all(r, body, 65536);
+    int http_status = r->status;
+    http_close(r);
+    heap_caps_free(r);
+    if (n <= 0) {
+        ESP_LOGW(TAG, "search kuwo: empty body (status %d)", http_status);
+        heap_caps_free(body);
+        return 0;
+    }
+    int count = 0;
+    const char *p = strstr(body, "abslist");
+    if (p != NULL) {
+        p = strchr(p, '[');
+    }
+    if (p != NULL) {
+        p++;
+        int depth = 0;
+        const char *rec = NULL;
+        for (; *p != 0 && count < max && count < MUSIC_LIMIT_KUWO; p++) {
+            if (*p == '{') {
+                if (depth == 0) {
+                    rec = p;
+                }
+                depth++;
+            } else if (*p == '}') {
+                if (depth > 0) {
+                    depth--;
+                    if (depth == 0 && rec != NULL) {
+                        if (kuwo_parse_record(rec, p + 1, &songs[count])) {
+                            count++;
+                        }
+                        rec = NULL;
+                    }
+                }
+            }
+        }
+    }
+    heap_caps_free(body);
+    ESP_LOGI(TAG, "search kuwo '%s' -> %d", query, count);
+    return count;
+}
+
+/* ------------------------------------------------------------- Kugou search */
+
+/* Lightweight JSON record parsing: Kugou search responses can be ~60-100 KB
+ * (mostly unused fields), so avoid building a cJSON DOM in internal RAM. */
+static bool json_field_str(const char *rec, const char *end, const char *key, char *out, size_t cap)
+{
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = find_bounded(rec, end, pat);
+    if (p == NULL) {
+        return false;
+    }
+    p += strlen(pat);
+    char raw[256];
+    size_t w = 0;
+    while (p < end && *p) {
+        if (*p == '\\' && p + 1 < end) {
+            if (w + 2 < sizeof(raw)) {
+                raw[w++] = *p;
+                raw[w++] = p[1];
+            }
+            p += 2;
+            continue;
+        }
+        if (*p == '"') {
+            break;
+        }
+        if (w + 1 < sizeof(raw)) {
+            raw[w++] = *p;
+        }
+        p++;
+    }
+    raw[w] = 0;
+    unescape_text(out, cap, raw);
+    trim_ws(out);
+    return out[0] != 0;
+}
+
+static int json_field_int(const char *rec, const char *end, const char *key)
+{
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = find_bounded(rec, end, pat);
+    if (p == NULL) {
+        return 0;
+    }
+    p += strlen(pat);
+    while (p < end && (*p == ' ' || *p == '\t')) {
+        p++;
+    }
+    int v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        p++;
+    }
+    return v;
+}
+
+static bool kugou_parse_record(const char *rec, const char *end, song_t *dst)
+{
+    char hash[64] = "";
+    char name[128] = "";
+    char artist[64] = "";
+    if (!json_field_str(rec, end, "hash", hash, sizeof(hash)) ||
+        !json_field_str(rec, end, "songname", name, sizeof(name))) {
+        return false;
+    }
+    if (!json_field_str(rec, end, "singername", artist, sizeof(artist))) {
+        copy_utf8(artist, sizeof(artist), "未知");
+    }
+    memset(dst, 0, sizeof(*dst));
+    dst->source = SRC_KUGOU;
+    copy_utf8(dst->id, sizeof(dst->id), hash);
+    copy_utf8(dst->name, sizeof(dst->name), name);
+    copy_utf8(dst->artist, sizeof(dst->artist), artist);
+    dst->duration = json_field_int(rec, end, "duration");
+    return dst->id[0] != 0 && dst->name[0] != 0;
+}
+
+static int search_kugou(const char *query, song_t *songs, int max)
+{
+    char enc[384];
+    url_encode(query, enc, sizeof(enc));
+    char path[640];
+    snprintf(path, sizeof(path),
+             "/api/v3/search/song?format=json&keyword=%s&page=1&pagesize=%d&showtype=1",
+             enc, MUSIC_LIMIT_KUGOU);
+    http_resp_t *r = (http_resp_t *)heap_caps_calloc(1, sizeof(http_resp_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (r == NULL) {
+        return 0;
+    }
+    r->fd = -1;
+    if (http_open(KUGOU_SEARCH_HOST, 80, "GET", path, NULL, NULL, REF_KUGOU, 4500, r) != 0) {
+        ESP_LOGW(TAG, "search kugou: open failed");
+        heap_caps_free(r);
+        return 0;
+    }
+    char *body = (char *)heap_caps_malloc(131072, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (body == NULL) {
+        http_close(r);
+        heap_caps_free(r);
+        return 0;
+    }
+    int n = read_body_all(r, body, 131072);
+    int http_status = r->status;
+    http_close(r);
+    heap_caps_free(r);
+    if (n <= 0) {
+        ESP_LOGW(TAG, "search kugou: empty body (status %d)", http_status);
+        heap_caps_free(body);
+        return 0;
+    }
+    int count = 0;
+    const char *p = strstr(body, "\"info\"");
+    if (p != NULL) {
+        p = strchr(p, '[');
+    }
+    if (p != NULL) {
+        p++;
+        int depth = 0;
+        bool instr = false;
+        bool esc = false;
+        const char *rec = NULL;
+        for (; *p != 0 && count < max && count < MUSIC_LIMIT_KUGOU; p++) {
+            const char c = *p;
+            if (instr) {
+                if (esc) {
+                    esc = false;
+                } else if (c == '\\') {
+                    esc = true;
+                } else if (c == '"') {
+                    instr = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                instr = true;
+            } else if (c == '{') {
+                if (depth == 0) {
+                    rec = p;
+                }
+                depth++;
+            } else if (c == '}') {
+                if (depth > 0) {
+                    depth--;
+                    if (depth == 0 && rec != NULL) {
+                        if (kugou_parse_record(rec, p + 1, &songs[count])) {
+                            count++;
+                        }
+                        rec = NULL;
+                    }
+                }
+            }
+        }
+    }
+    heap_caps_free(body);
+    ESP_LOGI(TAG, "search kugou '%s' -> %d", query, count);
+    return count;
+}
+
+/* --------------------------------------------------------- gather + ranking */
+
+static void gather(const char *query, song_t *songs, int cap, int *out_count)
+{
+    int n = 0;
+    n += search_netease(query, songs + n, cap - n);
+    n += search_kuwo(query, songs + n, cap - n);
+    n += search_kugou(query, songs + n, cap - n);
+    *out_count = n;
+}
+
+static int split_tokens(const char *query, char tokens[][32], int max)
+{
+    int n = 0;
+    const char *p = query;
+    while (*p && n < max) {
+        bool sep = (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n');
+        if (!sep && (unsigned char)p[0] == 0xE3 && (unsigned char)p[1] == 0x80 &&
+            (unsigned char)p[2] == 0x80) {
+            sep = true;
+        }
+        if (sep) {
+            p += ((unsigned char)*p == 0xE3) ? 3 : 1;
+            continue;
+        }
+        size_t w = 0;
+        while (*p) {
+            if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                break;
+            }
+            if ((unsigned char)p[0] == 0xE3 && (unsigned char)p[1] == 0x80 &&
+                (unsigned char)p[2] == 0x80) {
+                break;
+            }
+            if (w + 1 < 32) {
+                tokens[n][w++] = *p;
+            }
+            p++;
+        }
+        tokens[n][w] = 0;
+        if (w > 0) {
+            n++;
+        }
+    }
+    if (n == 0 && query[0] != 0) {
+        copy_utf8(tokens[0], 32, query);
+        n = 1;
+    }
+    return n;
+}
+
+static int score_song(const song_t *s, const char *query, char tokens[][32], int nt,
+                      int *name_hits, int *artist_hits)
+{
+    int nh = 0, ah = 0;
+    for (int i = 0; i < nt; i++) {
+        if (contains_ci(s->name, tokens[i])) {
+            nh++;
+        }
+        if (contains_ci(s->artist, tokens[i])) {
+            ah++;
+        }
+    }
+    int score = nh * 10 + ah * 18;
+    if (query[0] != 0 && contains_ci(s->name, query)) {
+        score += 4;
+    }
+    if (query[0] != 0 && contains_ci(s->artist, query)) {
+        score += 4;
+    }
+    static const char *bad_words[] = {
+        "伴奏", "ktv", "纯音乐", "钢琴", "吉他", "片段", "搞笑", "铃声",
+        "网友", "改编", "翻唱", "cover", "remix", "dj", "串烧", "混音",
+    };
+    for (size_t i = 0; i < sizeof(bad_words) / sizeof(bad_words[0]); i++) {
+        if (contains_ci(s->name, bad_words[i])) {
+            score -= 12;
+        }
+    }
+    static const char *live_words[] = {"live", "现场", "演唱会"};
+    for (size_t i = 0; i < sizeof(live_words) / sizeof(live_words[0]); i++) {
+        if (contains_ci(s->name, live_words[i])) {
+            score -= 2;
+        }
+    }
+    static const char *medley_words[] = {"+", "演唱会", "串烧", "联唱", "组曲", "金曲"};
+    for (size_t i = 0; i < sizeof(medley_words) / sizeof(medley_words[0]); i++) {
+        if (contains_ci(s->name, medley_words[i])) {
+            score -= 8;
+        }
+    }
+    if (s->duration > 600) {
+        score -= 8;
+    }
+    if (s->source == SRC_NETEASE) {
+        score += 3;
+    } else if (s->source == SRC_KUWO) {
+        score += 1;
+    } else {
+        score -= 1;
+    }
+    *name_hits = nh;
+    *artist_hits = ah;
+    return score;
+}
+
+/* ------------------------------------------------------- stream resolution */
 
 typedef struct {
     char host[96];
@@ -642,25 +1211,93 @@ static bool parse_http_url(const char *url, url_t *u)
     }
     char *colon = strchr(u->host, ':');
     if (colon != NULL) {
-        *colon = 0;       /* NetEase CDN always uses port 80 here */
+        *colon = 0;
     }
     return u->host[0] != 0 && u->path[0] != 0;
 }
 
-/* GET outer URL -> follow 302 -> verify audio/mpeg; returns open body stream. */
-static bool open_stream(unsigned long song_id, http_resp_t *out)
+/* Kuwo / Kugou CDNs also answer plain HTTP; convert https:// to http://. */
+static bool url_to_http(const char *url, char *out, size_t cap)
+{
+    if (url == NULL || out == NULL || cap == 0) {
+        return false;
+    }
+    if (strncmp(url, "https://", 8) == 0) {
+        snprintf(out, cap, "http://%s", url + 8);
+    } else if (strncmp(url, "http://", 7) == 0) {
+        copy_utf8(out, cap, url);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool open_url_stream(const char *url, const char *referer, http_resp_t *out)
+{
+    char current[1024];
+    if (!url_to_http(url, current, sizeof(current))) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 3; attempt++) {
+        url_t u;
+        if (!parse_http_url(current, &u)) {
+            return false;
+        }
+        http_resp_t *r = (http_resp_t *)heap_caps_calloc(1, sizeof(*r), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (r == NULL) {
+            return false;
+        }
+        r->fd = -1;
+        if (http_open(u.host, 80, "GET", u.path, NULL, NULL, referer, 7000, r) != 0) {
+            heap_caps_free(r);
+            return false;
+        }
+        if (r->status == 200 && is_audio_ctype(r->ctype) && !r->chunked) {
+            struct timeval tv;
+            tv.tv_sec = 2;
+            tv.tv_usec = 0;
+            setsockopt(r->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            *out = *r;
+            heap_caps_free(r);
+            return true;
+        }
+        if (r->status >= 300 && r->status < 400 && r->location[0] != 0 &&
+            r->location[0] != 'h') {
+            /* relative redirect not handled */
+            http_close(r);
+            heap_caps_free(r);
+            return false;
+        }
+        if (r->status >= 300 && r->status < 400 && r->location[0] != 0) {
+            char next[1024];
+            if (url_to_http(r->location, next, sizeof(next))) {
+                copy_utf8(current, sizeof(current), next);
+                http_close(r);
+                heap_caps_free(r);
+                continue;
+            }
+        }
+        ESP_LOGI(TAG, "stream http %d ctype '%s'", r->status, r->ctype);
+        http_close(r);
+        heap_caps_free(r);
+        return false;
+    }
+    return false;
+}
+
+static bool open_netease_stream(const char *song_id, http_resp_t *out)
 {
     char path[96];
-    snprintf(path, sizeof(path), "/song/media/outer/url?id=%lu.mp3", song_id);
+    snprintf(path, sizeof(path), "/song/media/outer/url?id=%s.mp3", song_id);
     http_resp_t *r = (http_resp_t *)heap_caps_calloc(1, sizeof(*r), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (r == NULL) {
         return false;
     }
-    if (http_open(MUSIC_HOST, MUSIC_PORT, "GET", path, NULL, NULL, 7000, r) != 0) {
+    if (http_open("music.163.com", 80, "GET", path, NULL, NULL, REF_NETEASE, 7000, r) != 0) {
         heap_caps_free(r);
         return false;
     }
-    ESP_LOGI(TAG, "outer id=%lu -> status %d ctype '%s' loc=%.80s", song_id, r->status, r->ctype, r->location);
+    ESP_LOGI(TAG, "outer id=%s -> status %d ctype '%s' loc=%.80s", song_id, r->status, r->ctype, r->location);
     if (r->status == 200 && is_audio_ctype(r->ctype)) {
         *out = *r;
         heap_caps_free(r);
@@ -675,16 +1312,20 @@ static bool open_stream(unsigned long song_id, http_resp_t *out)
     copy_utf8(loc, sizeof(loc), r->location);
     http_close(r);
     heap_caps_free(r);
+    char httpurl[1024];
+    if (!url_to_http(loc, httpurl, sizeof(httpurl))) {
+        ESP_LOGI(TAG, "id=%s redirect target not plain http: %.80s", song_id, loc);
+        return false;
+    }
     url_t u;
-    if (!parse_http_url(loc, &u)) {
-        ESP_LOGI(TAG, "id=%lu redirect target not plain http: %.80s", song_id, loc);
+    if (!parse_http_url(httpurl, &u)) {
         return false;
     }
     r = (http_resp_t *)heap_caps_calloc(1, sizeof(*r), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (r == NULL) {
         return false;
     }
-    if (http_open(u.host, 80, "GET", u.path, NULL, NULL, 7000, r) != 0) {
+    if (http_open(u.host, 80, "GET", u.path, NULL, NULL, REF_NETEASE, 7000, r) != 0) {
         heap_caps_free(r);
         return false;
     }
@@ -702,6 +1343,101 @@ static bool open_stream(unsigned long song_id, http_resp_t *out)
     *out = *r;
     heap_caps_free(r);
     return true;
+}
+
+static bool open_kuwo_stream(const char *rid, http_resp_t *out)
+{
+    char path[160];
+    snprintf(path, sizeof(path),
+             "/anti.s?type=convert_url&format=mp3&response=url&rid=%s&br=128kmp3", rid);
+    http_resp_t *r = (http_resp_t *)heap_caps_calloc(1, sizeof(*r), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (r == NULL) {
+        return false;
+    }
+    if (http_open(KUWO_ANTI_HOST, 80, "GET", path, NULL, NULL, REF_KUWO, 5000, r) != 0) {
+        heap_caps_free(r);
+        return false;
+    }
+    char url[1024];
+    int n = read_body_all(r, url, sizeof(url));
+    int status = r->status;
+    http_close(r);
+    heap_caps_free(r);
+    if (n <= 0) {
+        ESP_LOGI(TAG, "kuwo %s: empty convert_url (status %d)", rid, status);
+        return false;
+    }
+    trim_ws(url);
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) {
+        ESP_LOGI(TAG, "kuwo %s: no url (%.60s)", rid, url);
+        return false;
+    }
+    return open_url_stream(url, REF_KUWO, out);
+}
+
+static bool open_kugou_stream(const char *hash, http_resp_t *out)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/app/i/getSongInfo.php?cmd=playInfo&hash=%s", hash);
+    http_resp_t *r = (http_resp_t *)heap_caps_calloc(1, sizeof(*r), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (r == NULL) {
+        return false;
+    }
+    if (http_open(KUGOU_PLAY_HOST, 80, "GET", path, NULL, NULL, REF_KUGOU, 5000, r) != 0) {
+        heap_caps_free(r);
+        return false;
+    }
+    char *body = (char *)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (body == NULL) {
+        http_close(r);
+        heap_caps_free(r);
+        return false;
+    }
+    int n = read_body_all(r, body, 8192);
+    int status = r->status;
+    http_close(r);
+    heap_caps_free(r);
+    if (n <= 0) {
+        ESP_LOGI(TAG, "kugou %s: empty playInfo (status %d)", hash, status);
+        heap_caps_free(body);
+        return false;
+    }
+    cJSON *root = cJSON_Parse(body);
+    heap_caps_free(body);
+    if (root == NULL) {
+        ESP_LOGI(TAG, "kugou %s: playInfo parse failed", hash);
+        return false;
+    }
+    char url[1024] = "";
+    cJSON *u = cJSON_GetObjectItem(root, "url");
+    if (cJSON_IsString(u) && u->valuestring != NULL) {
+        copy_utf8(url, sizeof(url), u->valuestring);
+    }
+    char err[64] = "";
+    cJSON *e = cJSON_GetObjectItem(root, "error");
+    if (cJSON_IsString(e) && e->valuestring != NULL) {
+        copy_utf8(err, sizeof(err), e->valuestring);
+    }
+    cJSON_Delete(root);
+    if (url[0] == 0) {
+        ESP_LOGI(TAG, "kugou %s: not playable (%s)", hash, err[0] ? err : "no url");
+        return false;
+    }
+    return open_url_stream(url, REF_KUGOU, out);
+}
+
+static bool resolve_open(const song_t *s, http_resp_t *out)
+{
+    switch (s->source) {
+    case SRC_NETEASE:
+        return open_netease_stream(s->id, out);
+    case SRC_KUWO:
+        return open_kuwo_stream(s->id, out);
+    case SRC_KUGOU:
+        return open_kugou_stream(s->id, out);
+    default:
+        return false;
+    }
 }
 
 /* ------------------------------------------------------------ resampling */
@@ -749,7 +1485,6 @@ static bool rs_flush(resampler_t *rs)
     return ok;
 }
 
-/* Append decoded interleaved PCM; resample to 16 kHz mono and push to mixer. */
 static bool rs_feed(resampler_t *rs, const int16_t *pcm, int samples, int channels, int hz)
 {
     if (samples <= 0 || channels < 1 || channels > 2 || hz < 8000 || hz > 48000) {
@@ -758,7 +1493,6 @@ static bool rs_feed(resampler_t *rs, const int16_t *pcm, int samples, int channe
     for (int i = 0; i < samples; i++) {
         int32_t v = (channels == 2) ? (((int32_t)pcm[2 * i] + (int32_t)pcm[2 * i + 1]) / 2) : pcm[i];
         if (rs->mono_len >= rs->mono_cap) {
-            /* should not happen with a 4096-sample buffer; drop to stay safe */
             break;
         }
         rs->mono[rs->mono_len++] = (int16_t)v;
@@ -800,15 +1534,7 @@ static void music_task(void *arg)
 {
     (void)arg;
     char *query = (char *)heap_caps_malloc(sizeof(s_query), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (query == NULL) {
-        set_state(TG_MUSIC_ERROR);
-        s_task = NULL;
-        vTaskDelete(NULL);
-        return;
-    }
-    copy_utf8(query, sizeof(s_query), s_query);
-
-    song_t *songs = (song_t *)heap_caps_calloc(MUSIC_LIMIT, sizeof(song_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    song_t *songs = (song_t *)heap_caps_calloc(MUSIC_MAX_RESULTS, sizeof(song_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     http_resp_t *st = (http_resp_t *)heap_caps_calloc(1, sizeof(http_resp_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     mp3dec_t *dec = (mp3dec_t *)heap_caps_malloc(sizeof(mp3dec_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *in = (uint8_t *)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -820,44 +1546,113 @@ static void music_task(void *arg)
     rs.out_cap = 2048;
     rs.mono = (int16_t *)heap_caps_malloc(rs.mono_cap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     rs.out = (int16_t *)heap_caps_malloc(rs.out_cap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (query == NULL) {
+        set_state(TG_MUSIC_ERROR);
+        goto cleanup;
+    }
     if (st != NULL) {
         st->fd = -1;
     }
-
     if (songs == NULL || st == NULL || dec == NULL || in == NULL || pcm == NULL ||
         rs.mono == NULL || rs.out == NULL) {
         ESP_LOGE(TAG, "music: out of memory");
         set_state(TG_MUSIC_ERROR);
         goto cleanup;
     }
+    copy_utf8(query, sizeof(s_query), s_query);
     mp3dec_init(dec);
 
-    int count = search_songs(query, songs, MUSIC_LIMIT);
+    int count = 0;
+    gather(query, songs, MUSIC_MAX_RESULTS, &count);
     if (count <= 0) {
+        ESP_LOGW(TAG, "music: no search results for '%s'", query);
         set_state(TG_MUSIC_ERROR);
         goto cleanup;
     }
 
-    bool opened = false;
-    unsigned long chosen_id = 0;
-    char title[96] = "";
-    char artist[48] = "";
-    for (int i = 0; i < count && i < MUSIC_MAX_TRY && !s_stop; i++) {
-        if (s_paused || s_asr) {
-            i--;
-            vTaskDelay(pdMS_TO_TICKS(50));
+    /* Rank all providers' candidates by title/artist match, source and version quality. */
+    char tokens[8][32];
+    int nt = split_tokens(query, tokens, 8);
+    int score[MUSIC_MAX_RESULTS];
+    int nh[MUSIC_MAX_RESULTS];
+    int ah[MUSIC_MAX_RESULTS];
+    int order[MUSIC_MAX_RESULTS];
+    int max_nh = 0;
+    for (int i = 0; i < count; i++) {
+        if (songs[i].duration > 0 && songs[i].duration < 45) {
+            score[i] = -9999;
+            nh[i] = 0;
+            ah[i] = 0;
             continue;
         }
-        ESP_LOGI(TAG, "try %d/%d: %s - %s", i + 1, count < MUSIC_MAX_TRY ? count : MUSIC_MAX_TRY,
-                 songs[i].name, songs[i].artist);
-        if (open_stream(songs[i].id, st)) {
-            copy_utf8(title, sizeof(title), songs[i].name);
-            copy_utf8(artist, sizeof(artist), songs[i].artist);
-            chosen_id = songs[i].id;
+        score[i] = score_song(&songs[i], query, tokens, nt, &nh[i], &ah[i]);
+        if (nh[i] > max_nh) {
+            max_nh = nh[i];
+        }
+    }
+    int no = 0;
+    for (int i = 0; i < count; i++) {
+        if (score[i] <= -9000) {
+            continue;
+        }
+        if (max_nh > 0 && nh[i] == 0) {
+            continue;       /* there is a real title match; drop "other songs by the artist" */
+        }
+        if (nh[i] == 0 && ah[i] == 0 && nt > 0) {
+            continue;
+        }
+        order[no++] = i;
+    }
+    for (int i = 1; i < no; i++) {
+        int key = order[i];
+        int j = i - 1;
+        while (j >= 0) {
+            int prev = order[j];
+            bool less = score[prev] < score[key];
+            if (score[prev] == score[key]) {
+                less = songs[prev].source > songs[key].source;
+            }
+            if (!less) {
+                break;
+            }
+            order[j + 1] = prev;
+            j--;
+        }
+        order[j + 1] = key;
+    }
+    if (no == 0) {
+        ESP_LOGW(TAG, "music: no relevant candidates for '%s'", query);
+        set_state(TG_MUSIC_ERROR);
+        goto cleanup;
+    }
+    for (int i = 0; i < no && i < 8; i++) {
+        const song_t *c = &songs[order[i]];
+        ESP_LOGI(TAG, "cand[%d] [%s] score=%d nh=%d ah=%d %s - %s (%ds)", i, source_name(c->source),
+                 score[order[i]], nh[order[i]], ah[order[i]], c->name, c->artist, c->duration);
+    }
+
+    bool opened = false;
+    char title[96] = "";
+    char artist[48] = "";
+    char source[16] = "";
+    for (int k = 0; k < no && k < MUSIC_MAX_TRY && !s_stop;) {
+        if (s_paused || s_asr) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        const song_t *c = &songs[order[k]];
+        ESP_LOGI(TAG, "try %d/%d: [%s] %s - %s (score %d)", k + 1,
+                 no < MUSIC_MAX_TRY ? no : MUSIC_MAX_TRY, source_name(c->source), c->name, c->artist,
+                 score[order[k]]);
+        if (resolve_open(c, st)) {
+            copy_utf8(title, sizeof(title), c->name);
+            copy_utf8(artist, sizeof(artist), c->artist);
+            copy_utf8(source, sizeof(source), source_name(c->source));
             opened = true;
             break;
         }
-        ESP_LOGI(TAG, "skip unplayable id=%lu", songs[i].id);
+        ESP_LOGI(TAG, "skip unplayable [%s] id=%s", source_name(c->source), c->id);
+        k++;
     }
     if (!opened || s_stop) {
         ESP_LOGW(TAG, "music: no playable result for '%s'", query);
@@ -870,12 +1665,12 @@ static void music_task(void *arg)
     }
     copy_utf8(s_title, sizeof(s_title), title);
     copy_utf8(s_artist, sizeof(s_artist), artist);
+    copy_utf8(s_source, sizeof(s_source), source);
     s_state = TG_MUSIC_PLAYING;
     if (s_lock != NULL) {
         xSemaphoreGive(s_lock);
     }
-    ESP_LOGI(TAG, "playing: %s - %s (id=%lu, len=%ld)", title, artist,
-             chosen_id, (long)st->content_len);
+    ESP_LOGI(TAG, "playing: [%s] %s - %s (len=%ld)", source, title, artist, (long)st->content_len);
 
     int in_len = 0;
     bool eof = false;
@@ -937,7 +1732,6 @@ static void music_task(void *arg)
                 break;
             }
         } else if (!did && in_len >= 4096) {
-            /* no MPEG sync in a full buffer: drop half to resynchronise */
             memmove(in, in + 2048, (size_t)(in_len - 2048));
             in_len -= 2048;
         }
@@ -978,7 +1772,7 @@ void tg_l2_music_init(void)
 {
     if (s_lock == NULL) {
         s_lock = xSemaphoreCreateMutex();
-        ESP_LOGI(TAG, "music init (minimp3, netease http search)");
+        ESP_LOGI(TAG, "music init (multi-source: netease/kuwo/kugou + minimp3)");
     }
 }
 
@@ -1011,6 +1805,7 @@ bool tg_l2_music_play(const char *query)
     s_paused = false;
     s_title[0] = 0;
     s_artist[0] = 0;
+    s_source[0] = 0;
     set_state(TG_MUSIC_SEARCHING);
     tg_audio_music_reset();
     tg_audio_music_set_stopped(0);
@@ -1025,7 +1820,7 @@ bool tg_l2_music_play(const char *query)
         return false;
     }
     const int64_t t0 = esp_timer_get_time();
-    while ((esp_timer_get_time() - t0) < 20000000LL) {
+    while ((esp_timer_get_time() - t0) < 25000000LL) {
         int st = s_state;
         if (st == TG_MUSIC_PLAYING || st == TG_MUSIC_ERROR || st == TG_MUSIC_STOPPED) {
             break;
@@ -1103,6 +1898,20 @@ int tg_l2_music_status(char *title, size_t title_cap, char *artist, size_t artis
         *state = st;
     }
     return st;
+}
+
+void tg_l2_music_source(char *source, size_t source_cap)
+{
+    if (source == NULL || source_cap == 0) {
+        return;
+    }
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, pdMS_TO_TICKS(50));
+    }
+    copy_utf8(source, source_cap, s_source);
+    if (s_lock != NULL) {
+        xSemaphoreGive(s_lock);
+    }
 }
 
 void tg_l2_music_asr_begin(void)

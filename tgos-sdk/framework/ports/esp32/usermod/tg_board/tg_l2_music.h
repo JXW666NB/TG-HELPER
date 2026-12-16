@@ -38,6 +38,9 @@ bool tg_l2_music_toggle(void);
 /* Copy current track/state (any out pointer may be NULL). Returns state. */
 int tg_l2_music_status(char *title, size_t title_cap, char *artist, size_t artist_cap, int *state);
 
+/* Copy the provider name of the current/last track: "netease", "kuwo", "kugou". */
+void tg_l2_music_source(char *source, size_t source_cap);
+
 /* ASR pause hooks: music stops while the microphone is recording, resumes afterwards. */
 void tg_l2_music_asr_begin(void);
 void tg_l2_music_asr_end(void);

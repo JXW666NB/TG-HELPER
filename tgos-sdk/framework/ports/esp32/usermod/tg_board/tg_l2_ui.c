@@ -274,8 +274,10 @@ static void draw_home(int64_t t_ms)
     /* Music strip: shown while a song is playing / paused / being searched. */
     char mtitle[96] = "";
     char martist[48] = "";
+    char msource[16] = "";
     int mstate = 0;
     tg_l2_music_status(mtitle, sizeof(mtitle), martist, sizeof(martist), &mstate);
+    tg_l2_music_source(msource, sizeof(msource));
     if (mstate == TG_MUSIC_PLAYING || mstate == TG_MUSIC_PAUSED || mstate == TG_MUSIC_SEARCHING) {
         const char *st = (mstate == TG_MUSIC_PLAYING) ? "播放中" :
                          (mstate == TG_MUSIC_PAUSED) ? "已暂停" : "搜索中";
@@ -284,10 +286,21 @@ static void draw_home(int64_t t_ms)
         const int sx = TG_W - sw - 4;
         tg_disp_text(sx, 105, st, (mstate == TG_MUSIC_PAUSED) ? 0xFD20 : 0x07FF, -1, 1);
         char line[160];
+        const char *s_short = (strcmp(msource, "kuwo") == 0) ? "酷我" :
+                              (strcmp(msource, "kugou") == 0) ? "酷狗" :
+                              (strcmp(msource, "netease") == 0) ? "网易" : "";
         if (martist[0]) {
-            snprintf(line, sizeof(line), "音乐 %s - %s", mtitle, martist);
+            if (s_short[0]) {
+                snprintf(line, sizeof(line), "音乐[%s] %s - %s", s_short, mtitle, martist);
+            } else {
+                snprintf(line, sizeof(line), "音乐 %s - %s", mtitle, martist);
+            }
         } else {
-            snprintf(line, sizeof(line), "音乐 %s", mtitle);
+            if (s_short[0]) {
+                snprintf(line, sizeof(line), "音乐[%s] %s", s_short, mtitle);
+            } else {
+                snprintf(line, sizeof(line), "音乐 %s", mtitle);
+            }
         }
         /* truncate to the space left of the state label (UTF-8 aware) */
         const int maxw = sx - 8;

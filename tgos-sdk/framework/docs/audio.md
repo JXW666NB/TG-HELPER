@@ -64,3 +64,16 @@ tg_audio.out_drain(h); tg_audio.out_close(h)
 
 参考实现：`ports/esp32/usermod/tg_board/tg_l2_music.c`、`tg_l2_audio.c`（L2 构建）、`minimp3.h`（CC0）。
 注意：nano printf 不支持 `%lld`（会崩溃），日志/格式化统一用 `%lu/%ld`。
+
+### 多源聚合搜索（L2-0.5.0）
+
+`tg_l2_music.c` 现按 `song_t.source` 支持多个公开音源，一次搜歌 `gather()` 聚合后本地排序、逐条试播：
+
+| source | 搜索 | 取流 | 说明 |
+|---|---|---|---|
+| `netease` | `music.163.com/api/search/get/web`（POST） | `outer/url` 302 → CDN | 原有；VIP 404 自动跳过 |
+| `kuwo` | `search.kuwo.cn/r.s`（单引号 PHP 数组文本，chunked，轻量解析） | `antiserver.kuwo.cn/anti.s` → `http://kw-*.kuwo.cn` | 公开无登录；原唱资源较多 |
+| `kugou` | `mobilecdn.kugou.com/api/v3/search/song`（chunked，大响应用轻量 JSON 字段扫描） | `m.kugou.com/app/i/getSongInfo.php` → `sharefs.kugou.com` | 仅免费歌可播；VIP 返回“需要付费” |
+
+- 排名 `score_song()`：标题/歌手命中、源偏好；对 `伴奏/KTV/DJ/翻唱/网友改编/串烧/演唱会` 降权，过滤 <45s 片段；存在标题命中时丢弃“同歌手其他歌”。
+- 官方接口现状：网易云开放平台在线播放接入需版权/商务授权；QQ 音乐开发者平台 TME Connect 面向合作方、无个人公开 OpenAPI（公开 vkey 需登录）；汽水音乐无公开开放 API（非官方接口需 Cookie/签名，PC `/luna/*` 已变动）。因此当前只用公开接口；官方凭据到位后可沿用 `song_t.source + resolve_open()` 扩展。
