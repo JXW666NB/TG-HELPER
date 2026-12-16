@@ -158,7 +158,7 @@ $lines | Set-Content -LiteralPath $csv -Encoding ascii
    - 台灯自动出现在 TG Home 设备面板（协议 `tgos`，参数为 `gateway_ip/name/via=gateway`），预设按钮来自台灯自述 profile。
 3. 控制：TG Home 卡片 / 自由指令 / `POST /api/devices/台灯L2/control` / AI `control_complex_device("台灯L2","亮度 80%")`，全部经 N1 `/gateway/route` 按名字转发。
 4. 其他：`POST /api/web/iot/tgos/gateway/refresh` 刷新子设备；`POST /api/web/iot/tgos/gateway/remove` 移出；`POST /api/web/iot/tgos/route` 直接按名字控制；`GET /api/web/iot/tgos/devices` 返回网关 + 子设备（子设备带 `via:"gateway"`）。
-5. **非 TGOS 设备迁移（0.5.1 / TGH 新逻辑）**：TG Home 设备卡片长按 ≡ 拖到 N1 文件夹：TGH 调 `/gateway/register` 把设备 JSON 交给 N1，成功后删除 TGH 本地设备（完整备份留在 `~/.tgh_moved_devices.json`），N1 的 `/gateway/devices` 带 `generic:true` + profile，TGH `sync_home` 生成 `tgos` 卡片（标 `经 N1`）；拖出时 `/gateway/release` 调 N1 `/gateway/remove` 取回原 JSON 并恢复本地设备。UDP/TCP 由 N1 直接发；serial/MQTT 由 N1 POST 到 `pc_url` 的 `/api/internal/gateway/execute`，电脑按原协议代发（`pc_url/pc_key` 随 `/gateway/register` 下发并保存 NVS）。
+5. **非 TGOS 设备迁移（0.5.1 / TGH 新逻辑）**：TG Home 设备卡片按住左上角 ≡（或电脑上按住卡片空白处）拖到 N1 文件夹：TGH 调 `/gateway/register` 把设备 JSON 交给 N1，成功后删除 TGH 本地设备（完整备份留在 `~/.tgh_moved_devices.json`），N1 的 `/gateway/devices` 带 `generic:true` + profile，TGH `sync_home` 生成 `tgos` 卡片（标 `经 N1`）；拖出时 `/gateway/release` 调 N1 `/gateway/remove` 取回原 JSON 并恢复本地设备。UDP/TCP 由 N1 直接发；serial/MQTT 由 N1 POST 到 `pc_url` 的 `/api/internal/gateway/execute`，电脑按原协议代发（`pc_url/pc_key` 随 `/gateway/register` 下发并保存 NVS）。
 6. **DHCP 换 IP**：N1 收到子设备公告且 `key_id` 匹配 → 更新子设备 IP 并保存（实测热点重启后 L2 `.122→.206` 自动跟随）；TGH 已知绑定失联时听 UDP 9999 公告，按 `key_id` 跟随 N1 新 IP 后重探（实测 `.118→.182`）。
 7. **换板迁移（旧 N1 → S3/C3 N1）**：旧 N1 断电 → 新 N1 写 Wi-Fi NVS 并启动 → TGH 解绑旧 N1（若还留着旧记录）→ 绑定新 N1 → 把台灯转交给新 N1。TGH 的 `~/.tgh_tgos.json` 只保留新 N1 一条；旧 N1 与新 N1 同名 `网关N1`，不要让两台同时上电。
 

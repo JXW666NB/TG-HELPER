@@ -737,7 +737,7 @@ async function tgosUnbind(ip){
 
 // ═══════════ 网关文件夹（N1）+ 卡片拖拽（文件夹内 ↔ 电脑直连） ═══════════
 let _gwOpenIp=null, _drag=null, _toastTimer=null;
-const GW_HINT_HTML = '长按卡片左上角 <b>≡</b> 拖动：<b>拖到面板外松手</b> → 移出 N1 文件夹；TGOS 子设备交回电脑直连，其它设备从 N1 取回 JSON 恢复本地卡片；点击预设按钮或输入自定义指令可直接操控。';
+const GW_HINT_HTML = '按住卡片左上角 <b>≡</b> 拖动（电脑上按住卡片空白处也可以）：<b>拖到面板外松手</b> → 移出 N1 文件夹；TGOS 子设备交回电脑直连，其它设备从 N1 取回 JSON 恢复本地卡片；点击预设按钮或输入自定义指令可直接操控。';
 
 function toast(msg, isErr, isOk){
   const el=$('toast'); if(!el) return;
@@ -1007,12 +1007,12 @@ async function gwReleaseChild(gwIp, name, managed){
     : '✅ 「'+name+'」已交回电脑直接管辖，可在外面卡片继续控制', false, true);
 }
 
-// ── 长按 ≡ 拖拽 ──
-const LONG_PRESS_MS=420, DRAG_CANCEL_PX=10;
+// ── 拖拽（按住 ≡ 或电脑上按住卡片空白处；移动超过阈值即开始拖，无需先长按） ──
+const LONG_PRESS_MS=320, DRAG_START_PX=5;
 function dragCleanup(){
   const d=_drag; if(!d) return;
   if(d.timer) clearTimeout(d.timer);
-  try{ if(d.handle && d.handle.releasePointerCapture) d.handle.releasePointerCapture(d.pointerId); }catch(_e){}
+  try{ const cap=d.captureEl||d.handle; if(cap && cap.releasePointerCapture) cap.releasePointerCapture(d.pointerId); }catch(_e){}
   if(d.ghost) d.ghost.remove();
   if(d.card) d.card.classList.remove('dragging');
   document.querySelectorAll('[data-gw-card].drop-hover').forEach(x=>x.classList.remove('drop-hover'));
@@ -1066,8 +1066,9 @@ function dragStart(){
 function onDragMove(e){
   const d=_drag; if(!d || e.pointerId!==d.pointerId) return;
   if(!d.active){
-    if(Math.hypot(e.clientX-d.startX, e.clientY-d.startY) > DRAG_CANCEL_PX){ dragCleanup(); }
-    return;
+    if(Math.hypot(e.clientX-d.startX, e.clientY-d.startY) < DRAG_START_PX) return;
+    dragStart();
+    if(!_drag || !_drag.active) return;
   }
   e.preventDefault();
   if(d.ghost){
@@ -1112,16 +1113,23 @@ function onDragEnd(e){
   else if(action && action.type==='adopt') gwAdoptDevice(action.gwIp, action.name, action.protocol, action.ip);
 }
 function onHandleDown(e){
-  const h=e.target && e.target.closest ? e.target.closest('.drag-handle') : null;
-  if(!h || _drag) return;
+  if(_drag) return;
+  const t=e.target;
+  if(!t || !t.closest) return;
+  const h=t.closest('.drag-handle');
+  const card=t.closest('.mi-card');
+  if(!card) return;
   if(e.pointerType==='mouse' && e.button!==0) return;
-  const card=h.closest('.mi-card'); if(!card) return;
   const isChild=card.dataset.gwChild==='1';
   const isOuter=card.dataset.devCard==='1';
   if(!isChild && !isOuter) return;
+  // 电脑上整张卡片空白处都可拖；按钮/输入框等交互控件除外。触摸只认左上角 ≡（避免影响页面滚动）。
+  const interactive=t.closest('button,input,a,select,textarea,label,.gw-cmd-row,.mi-ctrl,.mi-ops');
+  if(!h && interactive) return;
+  if(!h && e.pointerType!=='mouse') return;
   const rect=card.getBoundingClientRect();
   _drag={
-    handle:h, card, kind:isChild?'child':'outer', pointerId:e.pointerId,
+    handle:h||null, captureEl:null, card, kind:isChild?'child':'outer', pointerId:e.pointerId,
     startX:e.clientX, startY:e.clientY, offX:e.clientX-rect.left, offY:e.clientY-rect.top, w:rect.width,
     active:false, timer:null, ghost:null, outside:false, targetGw:null,
     gwIp:card.dataset.gwIp||'', name:card.dataset.name||'',
@@ -1133,7 +1141,8 @@ function onHandleDown(e){
   document.addEventListener('pointermove', onDragMove, {passive:false});
   document.addEventListener('pointerup', onDragEnd);
   document.addEventListener('pointercancel', onDragEnd);
-  try{ h.setPointerCapture(e.pointerId); }catch(_e){}
+  const cap=h||card;
+  try{ cap.setPointerCapture(e.pointerId); _drag.captureEl=cap; }catch(_e){}
 }
 document.addEventListener('pointerdown', onHandleDown);
 document.addEventListener('contextmenu', e=>{ if(e.target && e.target.closest && e.target.closest('.drag-handle')) e.preventDefault(); });

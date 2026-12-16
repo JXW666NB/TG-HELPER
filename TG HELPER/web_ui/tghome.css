@@ -113,6 +113,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 /* ═══════════ 网关文件夹 / 卡片拖拽（N1 gateway folder） ═══════════ */
 .mi-card{position:relative}
 .mi-card.has-drag .mi-ic{margin-left:28px}
+.mi-card.has-drag{cursor:grab}
+.mi-card.has-drag.dragging{cursor:grabbing}
+.mi-card.has-drag button,.mi-card.has-drag input,.mi-card.has-drag a,.mi-card.has-drag select,.mi-card.has-drag textarea{cursor:pointer}
+.mi-card.has-drag input{cursor:text}
+body.gw-dragging,body.gw-dragging *{cursor:grabbing!important;user-select:none!important;-webkit-user-select:none!important}
 .drag-handle{position:absolute;top:8px;left:8px;width:24px;height:24px;border-radius:7px;border:1px solid var(--border);background:var(--panel);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;z-index:4;transition:all .15s}
 .drag-handle span{display:block;width:13px;height:2px;border-radius:2px;background:var(--sub)}
 .drag-handle:hover{border-color:var(--acc1);background:var(--card)}
